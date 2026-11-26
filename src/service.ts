@@ -259,7 +259,12 @@ export async function answering(timeoutMs = 1500): Promise<boolean> {
  * install one that's missing. Then wait for it to answer.
  */
 export async function ensure(): Promise<string[]> {
-  if (await answering()) return ["The worker is running."];
+  // A worker that was just (re)started needs a moment before it answers; don't restart it again.
+  for (let i = 0; i < 12; i++) {
+    if (await answering()) return ["The worker is running."];
+    if (!status().running) break;
+    await Bun.sleep(250);
+  }
   const notes = status().installed ? restart() : install();
   for (let i = 0; i < 40; i++) {
     if (await answering()) return [...notes, "The worker is running."];

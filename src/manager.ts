@@ -2,6 +2,7 @@ import type { Command, PermissionRequest, ProjectInfo, SessionSummary, WorkerEve
 import { hostname } from "node:os";
 import { paths, readJson, writeJson, type WorkerConfig } from "./config";
 import { createWorktree, removeWorktree, slugify } from "./git";
+import { fetchPr } from "./github";
 import { Session } from "./session";
 
 type Listener = (event: WorkerEvent) => void;
@@ -31,7 +32,54 @@ export class Manager {
 
   private emit = (event: WorkerEvent) => {
     for (const l of this.listeners) l(event);
+    // A PR link we haven't checked yet: check it now rather than waiting for the next poll.
+    if (event.type === "session.upsert" && event.session.links.some((l) => l.kind === "pr" && !l.pr && !this.prMisses.has(l.url))) {
+      const session = this.sessions.get(event.session.id);
+      if (session) void this.refreshPrs([session]);
+    }
   };
+
+  // ---------------------------------------------------------------- PR status
+
+  private prPoll = setInterval(() => void this.refreshPrs([...this.sessions.values()]), 60_000);
+  private prInFlight = new Set<string>();
+  /** URLs gh couldn't read (no gh, no access); retried only by the regular poll. */
+  private prMisses = new Set<string>();
+
+  private async refreshPrs(sessions: Session[]) {
+    for (const session of sessions) {
+      const prLinks = session.summary.links.filter((l) => l.kind === "pr" && !this.prInFlight.has(l.url));
+      // Merged and closed PRs don't change; skip them after the first check.
+      const due = prLinks.filter((l) => !l.pr || (l.pr.state !== "merged" && l.pr.state !== "closed"));
+      if (!due.length) continue;
+      due.forEach((l) => this.prInFlight.add(l.url));
+      const results = await Promise.all(due.map(async (l) => [l.url, await fetchPr(l.url)] as const));
+      due.forEach((l) => this.prInFlight.delete(l.url));
+
+      const fresh = new Map(results);
+      let changed = false;
+      const links = session.summary.links.map((l) => {
+        if (!fresh.has(l.url)) return l;
+        const pr = fresh.get(l.url);
+        if (!pr) {
+          this.prMisses.add(l.url);
+          return l;
+        }
+        this.prMisses.delete(l.url);
+        if (JSON.stringify({ ...l.pr, checkedAt: "" }) !== JSON.stringify({ ...pr, checkedAt: "" })) changed = true;
+        return { ...l, pr, title: l.title || `PR #${pr.number}` };
+      });
+      if (!changed) continue;
+      const patch: Partial<SessionSummary> = { links };
+      // Every PR merged and Claude isn't working: the session is done and its worktree can go.
+      const prs = links.filter((l) => l.pr).map((l) => l.pr!);
+      if (prs.length && prs.every((p) => p.state === "merged") && session.summary.state !== "running") {
+        patch.phase = "needs_cleanup";
+        patch.phaseSource = "inferred";
+      }
+      session.update(patch);
+    }
+  }
 
   private makeSession(summary: SessionSummary) {
     const project = this.project(summary.project);
@@ -134,6 +182,7 @@ export class Manager {
   }
 
   shutdown() {
+    clearInterval(this.prPoll);
     for (const s of this.sessions.values()) if (s.running) s.stop();
     writeJson(paths.sessions, [...this.sessions.values()].map((s) => s.summary));
   }

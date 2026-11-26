@@ -28,11 +28,32 @@ export interface Ticket {
   url?: string;
 }
 
+/**
+ * What a PR link shows, worked out from `gh pr view`:
+ * ready = open, checks pass, no conflicts, approved or no review required · open = open, waiting on review
+ * pending = checks still running · blocked = checks failed, conflicts or changes requested
+ * draft · merged · closed
+ */
+export type PrSummary = "ready" | "open" | "pending" | "blocked" | "draft" | "merged" | "closed";
+
+export interface PrStatus {
+  number: number;
+  title?: string;
+  state: "open" | "draft" | "merged" | "closed";
+  checks: "passing" | "failing" | "pending" | "none";
+  mergeable: "mergeable" | "conflicting" | "unknown";
+  review?: "approved" | "changes_requested" | "review_required";
+  summary: PrSummary;
+  checkedAt: string;
+}
+
 export interface Link {
   kind: LinkKind;
   title: string;
   url: string;
   at: string;
+  /** Present on GitHub PR links once the worker has checked them. */
+  pr?: PrStatus;
 }
 
 export interface Subagent {

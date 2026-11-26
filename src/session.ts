@@ -9,6 +9,7 @@ import type {
   WorkerEvent,
 } from "@harness/protocol";
 import { EventLog } from "./eventlog";
+import { prNumber, prUrlIn } from "./github";
 import { HARNESS_INSTRUCTIONS, HARNESS_TOOL_NAMES, harnessServer } from "./tools";
 
 /** Minimal async queue used as the session's streaming input. */
@@ -113,11 +114,7 @@ export class Session {
     const sink = {
       status: (phase: Phase, statusLine: string) => this.update({ phase, phaseSource: "reported", statusLine }),
       ticket: (ticket: Ticket) => this.update({ ticket: { ...this.summary.ticket, ...ticket } }),
-      link: (kind: LinkKind, title: string, url: string) => {
-        const links = this.summary.links.filter((l) => l.url !== url);
-        links.push({ kind, title, url, at: new Date().toISOString() });
-        this.update({ links });
-      },
+      link: (kind: LinkKind, title: string, url: string) => this.addLink(prUrlIn(url) ? "pr" : kind, title, url),
     };
     this.q = query({
       prompt: this.input,
@@ -211,7 +208,37 @@ export class Session {
       if (this.summary.state === "running") this.update({ state: "idle" });
       return;
     }
-    if (msg.type === "assistant" && msg.parent_tool_use_id === null) this.inferPhase(msg);
+    if (msg.type === "assistant" && msg.parent_tool_use_id === null) {
+      this.inferPhase(msg);
+      for (const block of msg.message.content) {
+        if (block.type !== "tool_use" || block.name !== "Bash") continue;
+        const cmd = String((block.input as { command?: unknown }).command ?? "");
+        if (/\bgh\s+pr\s+create\b/.test(cmd)) this.prCreates.add(block.id);
+      }
+    }
+    if (msg.type === "user") this.pinCreatedPrs(msg);
+  }
+
+  /** When Claude opens a PR with `gh pr create`, pin it even if it forgets to call post_link. */
+  private prCreates = new Set<string>();
+  private pinCreatedPrs(msg: Extract<SDKMessage, { type: "user" }>) {
+    const content = msg.message.content;
+    if (!Array.isArray(content)) return;
+    for (const block of content) {
+      if (block.type !== "tool_result" || !this.prCreates.delete(block.tool_use_id)) continue;
+      const text = typeof block.content === "string" ? block.content : JSON.stringify(block.content ?? "");
+      const url = prUrlIn(text);
+      if (url && !this.summary.links.some((l) => l.url === url)) {
+        this.addLink("pr", `PR #${prNumber(url)}`, url);
+      }
+    }
+  }
+
+  addLink(kind: LinkKind, title: string, url: string) {
+    const previous = this.summary.links.find((l) => l.url === url);
+    const links = this.summary.links.filter((l) => l.url !== url);
+    links.push({ kind, title, url, at: new Date().toISOString(), pr: previous?.pr });
+    this.update({ links });
   }
 
   private inferPhase(msg: Extract<SDKMessage, { type: "assistant" }>) {

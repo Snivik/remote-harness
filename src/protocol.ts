@@ -94,11 +94,25 @@ export interface ProjectInfo {
   permissionMode: PermissionMode;
 }
 
+export interface ClaudeStatus {
+  installed: boolean;
+  loggedIn: boolean;
+  version?: string;
+  /** e.g. "max", "team", when logged in with a subscription. */
+  subscription?: string;
+}
+
 export interface WorkerInfo {
   id: string;
   name: string;
   hostname: string;
   projects: ProjectInfo[];
+  /** Worker build (git sha) and machine details; absent from workers older than these fields. */
+  version?: string;
+  platform?: string;
+  claude?: ClaudeStatus;
+  /** Running under launchd/systemd, so `worker.update` can restart it. */
+  service?: boolean;
 }
 
 export const PermissionMode = z.enum(["default", "acceptEdits", "auto", "plan", "bypassPermissions"]);
@@ -108,6 +122,22 @@ export type PermissionMode = z.infer<typeof PermissionMode>;
 
 export const Command = z.discriminatedUnion("type", [
   z.object({ type: z.literal("sessions.list") }),
+  z.object({
+    type: z.literal("projects.add"),
+    name: z.string().min(1),
+    repoPath: z.string().min(1),
+    base: z.string().optional(),
+    permissionMode: PermissionMode.optional(),
+  }),
+  z.object({ type: z.literal("projects.remove"), name: z.string() }),
+  /** Find git repositories under `root` (default: home), to offer as projects. */
+  z.object({ type: z.literal("repos.find"), root: z.string().optional(), depth: z.number().int().min(1).max(6).optional() }),
+  /** Start `claude auth login` on the machine; answers with the sign-in URL to open. */
+  z.object({ type: z.literal("claude.login.start") }),
+  /** Finish the login with the code the sign-in page shows. */
+  z.object({ type: z.literal("claude.login.finish"), code: z.string().min(1) }),
+  /** Download the latest worker from the relay and restart. */
+  z.object({ type: z.literal("worker.update") }),
   z.object({ type: z.literal("projects.list") }),
   z.object({
     type: z.literal("session.create"),

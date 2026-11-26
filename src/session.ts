@@ -39,6 +39,13 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
   }
 }
 
+/** HARNESS_CLAUDE_PATH, else `claude` on PATH or in the native installer's location; else the SDK's bundled copy. */
+export const CLAUDE_PATH =
+  process.env.HARNESS_CLAUDE_PATH ||
+  Bun.which("claude") ||
+  [`${process.env.HOME}/.local/bin/claude`, `${process.env.HOME}/.claude/local/claude`].find((p) => Bun.file(p).size > 0) ||
+  undefined;
+
 const TICKET_IN_BRANCH = /(?:^|[/_-])([a-z][a-z0-9]{1,9}-\d+)(?=$|[/_-])/i;
 const CI_COMMAND = /\bgh\s+(pr\s+checks|run\s+(watch|view|list))\b|\bci\b.*\bstatus\b/;
 const REVIEW_COMMAND = /\bgh\s+(pr\s+view\b.*--comments|api\b.*\/(comments|reviews))|greptile|coderabbit/i;
@@ -133,6 +140,9 @@ export class Session {
             ? { behavior: "allow", updatedInput: input }
             : this.askPermission(toolName, input, signal, title, decisionReason),
         stderr: (line) => process.stderr.write(`[${this.summary.id.slice(0, 8)}] ${line}`),
+        // Use the machine's own Claude Code when it has one (always true on installed workers).
+        // 'argv' keeps the SDK compatible with Claude Code versions older than the one it bundles.
+        ...(CLAUDE_PATH ? { pathToClaudeCodeExecutable: CLAUDE_PATH, mcpServersDelivery: "argv" as const } : {}),
       },
     });
     this.summary.startedOnce = true;

@@ -11,6 +11,7 @@ export function connectRelay(manager: Manager, relayUrl: string, token: string) 
     if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
   };
   manager.subscribe((event) => send({ type: "event", event }));
+  manager.onInfoChanged(() => send({ type: "hello", worker: manager.info() }));
 
   const open = () => {
     const url = new URL(relayUrl.replace(/\/$/, "") + "/worker");

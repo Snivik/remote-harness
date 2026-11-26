@@ -52,3 +52,10 @@ export async function removeWorktree(project: ProjectInfo, worktreePath: string,
   await git(project.repoPath, "worktree", "prune");
   if (deleteBranch) await git(project.repoPath, "branch", "-D", branch).catch(() => undefined);
 }
+
+/** origin's default branch, else the checked-out branch, else "main". */
+export async function defaultBranch(repoPath: string): Promise<string> {
+  const head = await git(repoPath, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").catch(() => "");
+  if (head) return head.replace(/^origin\//, "");
+  return (await git(repoPath, "branch", "--show-current").catch(() => "")) || "main";
+}

@@ -1,8 +1,12 @@
 import type { Command, PermissionRequest, ProjectInfo, SessionSummary, WorkerEvent, WorkerInfo } from "@harness/protocol";
 import { hostname } from "node:os";
-import { paths, readJson, writeJson, type WorkerConfig } from "./config";
-import { createWorktree, removeWorktree, slugify } from "./git";
+import { addProject, paths, readJson, saveConfig, writeJson, type WorkerConfig } from "./config";
+import { assertRepo, createWorktree, defaultBranch, removeWorktree, slugify } from "./git";
 import { fetchPr } from "./github";
+import { claudeStatus, findRepos, loginFinish, loginStart, updateFromRelay, WORKER_VERSION } from "./machine";
+import * as service from "./service";
+import { basename, resolve } from "node:path";
+import type { ClaudeStatus } from "@harness/protocol";
 import { Session } from "./session";
 
 type Listener = (event: WorkerEvent) => void;
@@ -21,8 +25,28 @@ export class Manager {
     }
   }
 
+  private claude: ClaudeStatus = claudeStatus();
+  private infoListeners = new Set<() => void>();
+
   info(): WorkerInfo {
-    return { id: this.cfg.workerId, name: this.cfg.name, hostname: hostname(), projects: this.cfg.projects };
+    return {
+      id: this.cfg.workerId,
+      name: this.cfg.name,
+      hostname: hostname(),
+      projects: this.cfg.projects,
+      version: WORKER_VERSION,
+      platform: `${process.platform}-${process.arch}`,
+      claude: this.claude,
+      service: service.underService(),
+    };
+  }
+
+  /** Called when what `info()` returns changes (projects, Claude login), so the relay can re-announce us. */
+  onInfoChanged(listener: () => void) {
+    this.infoListeners.add(listener);
+  }
+  private infoChanged() {
+    for (const l of this.infoListeners) l();
   }
 
   subscribe(listener: Listener) {
@@ -110,6 +134,38 @@ export class Manager {
     switch (command.type) {
       case "projects.list":
         return { projects: this.cfg.projects };
+      case "projects.add": {
+        const repoPath = resolve(command.repoPath.replace(/^~(?=$|\/)/, process.env.HOME ?? "~"));
+        await assertRepo(repoPath);
+        const name = command.name.trim() || basename(repoPath);
+        const base = command.base ?? (await defaultBranch(repoPath));
+        const project = addProject(this.cfg, name, repoPath, base, command.permissionMode ?? "default");
+        this.infoChanged();
+        return { project };
+      }
+      case "projects.remove":
+        this.cfg.projects = this.cfg.projects.filter((p) => p.name !== command.name);
+        saveConfig(this.cfg);
+        this.infoChanged();
+        return {};
+      case "repos.find":
+        return { repos: findRepos(command.root, command.depth) };
+      case "claude.login.start":
+        return await loginStart();
+      case "claude.login.finish": {
+        this.claude = await loginFinish(command.code);
+        this.infoChanged();
+        return { claude: this.claude };
+      }
+      case "worker.update": {
+        const token = this.cfg.token ?? process.env.HARNESS_TOKEN;
+        if (!this.cfg.relayUrl || !token) throw new Error("This worker has no relay configured.");
+        const result = await updateFromRelay(this.cfg.relayUrl, token);
+        const restarting = service.underService();
+        // Answer first, then restart: the service manager brings the new version up.
+        if (restarting) setTimeout(() => service.restart(), 500);
+        return { ...result, restarting };
+      }
       case "sessions.list": {
         const sessions = [...this.sessions.values()].map((s) => s.summary);
         const permissions: PermissionRequest[] = [...this.sessions.values()].flatMap((s) => s.pendingPermissions());

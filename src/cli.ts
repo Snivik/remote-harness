@@ -7,10 +7,14 @@ import { addProject, loadConfig, paths, saveConfig } from "./config";
 import { assertRepo } from "./git";
 import { Manager } from "./manager";
 import { connectRelay } from "./relay";
+import * as service from "./service";
 
 const USAGE = `harness-worker — runs Claude Code sessions for agent-harness
 
   serve [--relay wss://host] [--token T] [--name NAME]   run the worker (flags are saved to config)
+  configure --relay wss://host --token T [--name NAME]   save relay settings without starting
+  service install | uninstall | restart | status         run the worker as a launchd/systemd service
+  doctor                                                 report what this machine has (JSON)
   project add <name> <repo-path> [--base main] [--permission-mode default|acceptEdits|auto|plan]
   project list
   sessions                                               list sessions (needs a running worker)
@@ -119,6 +123,36 @@ async function main() {
       const mode = PermissionMode.parse(values["permission-mode"] ?? "default");
       const p = addProject(loadConfig(), name, repoPath, values.base ?? "main", mode);
       return console.log(`project ${p.name} → ${p.repoPath} (base ${p.base}, ${p.permissionMode})`);
+    }
+    case "configure": {
+      const cfg = loadConfig();
+      if (values.relay) cfg.relayUrl = values.relay;
+      if (values.token) cfg.token = values.token;
+      if (values.name) cfg.name = values.name;
+      saveConfig(cfg);
+      return console.log(`configured ${cfg.name} → ${cfg.relayUrl ?? "(no relay)"}`);
+    }
+    case "service install":
+      return service.install().forEach((n) => console.log(n));
+    case "service uninstall":
+      return service.uninstall().forEach((n) => console.log(n));
+    case "service restart":
+      return service.restart().forEach((n) => console.log(n));
+    case "service status":
+      return console.log(JSON.stringify(service.status()));
+    case "doctor": {
+      const cfg = loadConfig();
+      return console.log(
+        JSON.stringify({
+          platform: process.platform,
+          arch: process.arch,
+          workerId: cfg.workerId,
+          name: cfg.name,
+          relayUrl: cfg.relayUrl ?? null,
+          projects: cfg.projects.map((p) => p.name),
+          service: service.status(),
+        }),
+      );
     }
     case "project list":
       for (const p of loadConfig().projects) console.log(`${p.name}\t${p.repoPath}\tbase=${p.base}\t${p.permissionMode}`);

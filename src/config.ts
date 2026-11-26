@@ -15,8 +15,6 @@ export const paths = {
 export interface WorkerConfig {
   workerId: string;
   name: string;
-  relayUrl?: string;
-  token?: string;
   projects: ProjectInfo[];
 }
 
@@ -46,8 +44,6 @@ export function loadConfig(): WorkerConfig {
   const full: WorkerConfig = {
     workerId: cfg.workerId ?? crypto.randomUUID(),
     name: cfg.name ?? hostname().replace(/\.local$/, ""),
-    relayUrl: cfg.relayUrl,
-    token: cfg.token,
     projects: cfg.projects ?? [],
   };
   if (!cfg.workerId) writeJson(paths.config, full);

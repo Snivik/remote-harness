@@ -3,7 +3,7 @@ import { hostname } from "node:os";
 import { addProject, paths, readJson, saveConfig, writeJson, type WorkerConfig } from "./config";
 import { assertRepo, createWorktree, defaultBranch, removeWorktree, slugify } from "./git";
 import { fetchPr } from "./github";
-import { claudeStatus, findRepos, loginFinish, loginStart, updateFromRelay, WORKER_VERSION } from "./machine";
+import { claudeStatus, findRepos, loginFinish, loginStart, WORKER_VERSION } from "./machine";
 import * as service from "./service";
 import { basename, resolve } from "node:path";
 import type { ClaudeStatus } from "@harness/protocol";
@@ -41,7 +41,7 @@ export class Manager {
     };
   }
 
-  /** Called when what `info()` returns changes (projects, Claude login), so the relay can re-announce us. */
+  /** Called when what `info()` returns changes (projects, Claude login), so connected clients get a fresh hello. */
   onInfoChanged(listener: () => void) {
     this.infoListeners.add(listener);
   }
@@ -156,15 +156,6 @@ export class Manager {
         this.claude = await loginFinish(command.code);
         this.infoChanged();
         return { claude: this.claude };
-      }
-      case "worker.update": {
-        const token = this.cfg.token ?? process.env.HARNESS_TOKEN;
-        if (!this.cfg.relayUrl || !token) throw new Error("This worker has no relay configured.");
-        const result = await updateFromRelay(this.cfg.relayUrl, token);
-        const restarting = service.underService();
-        // Answer first, then restart: the service manager brings the new version up.
-        if (restarting) setTimeout(() => service.restart(), 500);
-        return { ...result, restarting };
       }
       case "sessions.list": {
         const sessions = [...this.sessions.values()].map((s) => s.summary);

@@ -1,5 +1,5 @@
-// Wire protocol shared by relay, worker and (mirrored in Rust) the desktop client.
-// JSON text frames over WebSocket. See docs/SPEC.md.
+// Wire protocol between the worker and the desktop client (mirrored in Rust in apps/client/src/protocol.rs).
+// Frames are newline-delimited JSON on the worker socket. See docs/SPEC.md.
 import { z } from "zod";
 
 // ---------------------------------------------------------------- sidebar model
@@ -107,11 +107,11 @@ export interface WorkerInfo {
   name: string;
   hostname: string;
   projects: ProjectInfo[];
-  /** Worker build (git sha) and machine details; absent from workers older than these fields. */
+  /** Worker build: a hash of the installed bundle ("dev" when run from source). The app updates it when it differs. */
   version?: string;
   platform?: string;
   claude?: ClaudeStatus;
-  /** Running under launchd/systemd, so `worker.update` can restart it. */
+  /** Running under launchd/systemd (survives the app disconnecting and reboots). */
   service?: boolean;
 }
 
@@ -136,8 +136,6 @@ export const Command = z.discriminatedUnion("type", [
   z.object({ type: z.literal("claude.login.start") }),
   /** Finish the login with the code the sign-in page shows. */
   z.object({ type: z.literal("claude.login.finish"), code: z.string().min(1) }),
-  /** Download the latest worker from the relay and restart. */
-  z.object({ type: z.literal("worker.update") }),
   z.object({ type: z.literal("projects.list") }),
   z.object({
     type: z.literal("session.create"),
@@ -190,32 +188,22 @@ export type WorkerEvent =
   | { type: "permission.resolved"; sessionId: string; requestId: string; allow: boolean };
 
 // ---------------------------------------------------------------- frames
+// Newline-delimited JSON over the worker's Unix socket (~/.agent-harness/worker.sock). Remote clients reach it
+// through `ssh <host> harness-worker attach`, which bridges that socket to stdin/stdout. One frame per line.
 
-/** Worker → relay */
+/** Worker → client. `hello` is sent first on every connection and again whenever WorkerInfo changes. */
 export type WorkerFrame =
   | { type: "hello"; worker: WorkerInfo }
   | { type: "event"; event: WorkerEvent }
-  | { type: "command.result"; requestId: string; clientId: string; ok: true; data?: unknown }
-  | { type: "command.result"; requestId: string; clientId: string; ok: false; error: string };
+  | { type: "result"; requestId: string; ok: true; data?: unknown }
+  | { type: "result"; requestId: string; ok: false; error: string };
 
-/** Relay → worker */
-export type RelayToWorkerFrame = { type: "command"; requestId: string; clientId: string; command: Command };
-
-/** Client → relay */
+/** Client → worker */
 export const ClientFrame = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("command"), workerId: z.string(), requestId: z.string(), command: Command }),
+  z.object({ type: z.literal("command"), requestId: z.string(), command: Command }),
   z.object({ type: z.literal("ping") }),
 ]);
 export type ClientFrame = z.infer<typeof ClientFrame>;
-
-/** Relay → client */
-export type RelayToClientFrame =
-  | { type: "workers"; workers: WorkerInfo[] }
-  | { type: "worker.online"; worker: WorkerInfo }
-  | { type: "worker.offline"; workerId: string }
-  | { type: "event"; workerId: string; event: WorkerEvent }
-  | { type: "command.result"; workerId: string; requestId: string; ok: boolean; data?: unknown; error?: string }
-  | { type: "pong" };
 
 export function parseJson(text: string | Buffer): unknown {
   try {

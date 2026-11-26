@@ -1,6 +1,6 @@
-// Machine-level chores the desktop app can ask for over the relay: Claude login, finding repos, self-update.
+// Machine-level chores the desktop app can ask for: Claude login and finding repos.
 import type { ClaudeStatus } from "@harness/protocol";
-import { readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { CLAUDE_PATH } from "./session";
@@ -113,22 +113,4 @@ export function findRepos(root = homedir(), depth = 3): string[] {
   };
   walk(start, depth);
   return found.sort();
-}
-
-// ---------------------------------------------------------------- self-update
-
-/** Replace this worker's bundle with the relay's latest. Only for installed (bundled) workers. */
-export async function updateFromRelay(relayWsUrl: string, token: string): Promise<{ from: string; to: string }> {
-  const self = Bun.main;
-  if (!self.endsWith("harness-worker.js")) {
-    throw new Error("This worker runs from a source checkout; update it with `git pull` and restart it.");
-  }
-  const http = relayWsUrl.replace(/^ws/, "http").replace(/\/$/, "");
-  const res = await fetch(`${http}/worker.js`, { headers: { authorization: `Bearer ${token}` } });
-  if (!res.ok) throw new Error(`Couldn't download the worker from the relay (${res.status})`);
-  const text = await res.text();
-  const to = res.headers.get("x-harness-worker-version") ?? "unknown";
-  writeFileSync(`${self}.download`, text);
-  renameSync(`${self}.download`, self);
-  return { from: WORKER_VERSION, to };
 }

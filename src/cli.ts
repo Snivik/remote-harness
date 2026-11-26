@@ -1,19 +1,22 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
-import { existsSync, rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Command, PermissionMode, type SessionSummary } from "@harness/protocol";
 import { addProject, loadConfig, paths, saveConfig } from "./config";
 import { assertRepo } from "./git";
 import { Manager } from "./manager";
-import { connectRelay } from "./relay";
+import { attach, request, startServer } from "./server";
 import * as service from "./service";
+import { WORKER_VERSION } from "./machine";
 
 const USAGE = `harness-worker — runs Claude Code sessions for agent-harness
 
-  serve [--relay wss://host] [--token T] [--name NAME]   run the worker (flags are saved to config)
-  configure --relay wss://host --token T [--name NAME]   save relay settings without starting
+  serve [--name NAME]                                    run the worker in the foreground
+  attach                                                 bridge the worker's socket to stdin/stdout (the app uses this over SSH)
+  configure [--name NAME]                                save settings without starting
   service install | uninstall | restart | status         run the worker as a launchd/systemd service
+  service ensure                                         start or repair it only if it isn't answering
   doctor                                                 report what this machine has (JSON)
   project add <name> <repo-path> [--base main] [--permission-mode default|acceptEdits|auto|plan]
   project list
@@ -29,8 +32,6 @@ const { values, positionals } = parseArgs({
   args: argv,
   allowPositionals: true,
   options: {
-    relay: { type: "string" },
-    token: { type: "string" },
     name: { type: "string" },
     base: { type: "string" },
     branch: { type: "string" },
@@ -40,17 +41,9 @@ const { values, positionals } = parseArgs({
   },
 });
 
-/** Send a command to the running worker over its unix socket. */
+/** Send a command to the running worker over its socket. */
 async function control(command: Command): Promise<any> {
-  if (!existsSync(paths.socket)) throw new Error("worker is not running (start it with `harness-worker serve`)");
-  const res = await fetch("http://worker/command", {
-    method: "POST",
-    body: JSON.stringify(command),
-    unix: paths.socket,
-  } as RequestInit);
-  const body = (await res.json()) as { ok: boolean; data?: unknown; error?: string };
-  if (!body.ok) throw new Error(body.error);
-  return body.data;
+  return request(paths.socket, command);
 }
 
 function printSessions(sessions: SessionSummary[]) {
@@ -72,37 +65,25 @@ async function resolveId(prefix: string): Promise<string> {
 }
 
 async function serve() {
+  // The worker orchestrates every session on this machine, so there is only ever one.
+  if (await service.answering()) {
+    console.log("A worker is already running on this machine; not starting another.");
+    return;
+  }
   const cfg = loadConfig();
-  if (values.relay) cfg.relayUrl = values.relay;
-  if (values.token) cfg.token = values.token;
-  if (values.name) cfg.name = values.name;
-  saveConfig(cfg);
-
+  if (values.name) {
+    cfg.name = values.name;
+    saveConfig(cfg);
+  }
   const manager = new Manager(cfg);
-  if (existsSync(paths.socket)) rmSync(paths.socket);
-  const control = Bun.serve({
-    unix: paths.socket,
-    async fetch(req) {
-      const parsed = Command.safeParse(await req.json().catch(() => undefined));
-      if (!parsed.success) return Response.json({ ok: false, error: parsed.error.message });
-      try {
-        return Response.json({ ok: true, data: await manager.handle(parsed.data) });
-      } catch (err) {
-        return Response.json({ ok: false, error: String((err as Error).message ?? err) });
-      }
-    },
-  });
-
-  const token = cfg.token ?? process.env.HARNESS_TOKEN;
-  const disconnect = cfg.relayUrl && token ? connectRelay(manager, cfg.relayUrl, token) : undefined;
-  if (!disconnect) console.warn("no relay configured: local CLI only (pass --relay and --token)");
-  console.log(`worker ${cfg.name} (${cfg.workerId}) ready · ${cfg.projects.length} project(s) · control socket ${paths.socket}`);
+  const server = startServer(manager, paths.socket);
+  writeFileSync(service.PID_FILE, String(process.pid));
+  console.log(`worker ${cfg.name} (${cfg.workerId}) ready · ${cfg.projects.length} project(s) · ${paths.socket}`);
 
   const shutdown = () => {
-    disconnect?.();
     manager.shutdown();
-    control.stop();
-    rmSync(paths.socket, { force: true });
+    server.stop();
+    rmSync(service.PID_FILE, { force: true });
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
@@ -115,22 +96,26 @@ async function main() {
   switch (`${cmd} ${sub ?? ""}`.trim()) {
     case "serve":
       return serve();
+    case "attach":
+      return attach(paths.socket);
     case "project add": {
       const [name, repo] = rest;
       if (!name || !repo) throw new Error("usage: project add <name> <repo-path>");
       const repoPath = resolve(repo);
       await assertRepo(repoPath);
       const mode = PermissionMode.parse(values["permission-mode"] ?? "default");
-      const p = addProject(loadConfig(), name, repoPath, values.base ?? "main", mode);
+      // Through the running worker when there is one, so it sees the change; else straight into the config.
+      const added = await control({ type: "projects.add", name, repoPath, base: values.base, permissionMode: mode }).catch(() =>
+        ({ project: addProject(loadConfig(), name, repoPath, values.base ?? "main", mode) }),
+      );
+      const p = added.project;
       return console.log(`project ${p.name} → ${p.repoPath} (base ${p.base}, ${p.permissionMode})`);
     }
     case "configure": {
       const cfg = loadConfig();
-      if (values.relay) cfg.relayUrl = values.relay;
-      if (values.token) cfg.token = values.token;
       if (values.name) cfg.name = values.name;
       saveConfig(cfg);
-      return console.log(`configured ${cfg.name} → ${cfg.relayUrl ?? "(no relay)"}`);
+      return console.log(`configured ${cfg.name}`);
     }
     case "service install":
       return service.install().forEach((n) => console.log(n));
@@ -138,6 +123,8 @@ async function main() {
       return service.uninstall().forEach((n) => console.log(n));
     case "service restart":
       return service.restart().forEach((n) => console.log(n));
+    case "service ensure":
+      return (await service.ensure()).forEach((n) => console.log(n));
     case "service status":
       return console.log(JSON.stringify(service.status()));
     case "doctor": {
@@ -148,7 +135,7 @@ async function main() {
           arch: process.arch,
           workerId: cfg.workerId,
           name: cfg.name,
-          relayUrl: cfg.relayUrl ?? null,
+          version: WORKER_VERSION,
           projects: cfg.projects.map((p) => p.name),
           service: service.status(),
         }),

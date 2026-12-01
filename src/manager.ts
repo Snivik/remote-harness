@@ -5,12 +5,13 @@ import { assertRepo, createWorktree, defaultBranch, removeWorktree, slugify } fr
 import { fetchPr } from "./github";
 import { claudeStatus, loginFinish, loginStart, WORKER_VERSION } from "./machine";
 import { findRepos, isRepo, listFolder } from "./scan";
-import { developerInstructions, memoryPrompt, projectMemory, remember, setDeveloperInstructions, setProjectMemory } from "./memory";
-import { ackUpdates, loadBrief, makeRetroDir, pushUpdate, removeRetroDir, retroBrief, retroPrompt, retroServer, saveBrief, updates } from "./retro";
+import { legacyProjectMemory, memoryPrompt, projectMemory, remember, setProjectMemory, syncMemory, usePreferences, watchMemory } from "./memory";
+import { ackUpdates, loadBrief, loadContext, makeRetroDir, pushUpdate, removeRetroDir, retroBrief, retroPrompt, retroServer, saveBrief, saveContext, updates } from "./retro";
 import * as service from "./service";
 import { basename, resolve } from "node:path";
 import type { ClaudeStatus } from "@harness/protocol";
-import { listModels, Session } from "./session";
+import { listModels, machineUsage, Session } from "./session";
+import { noteRateLimit, toUsage, usageFromEvents, type RateLimits } from "./usage";
 
 type Listener = (event: WorkerEvent) => void;
 
@@ -26,6 +27,8 @@ export class Manager {
       const restored: SessionSummary = { ...summary, state: "stopped", pendingPermissions: 0, workerId: cfg.workerId };
       this.sessions.set(summary.id, this.makeSession(restored));
     }
+    // What Claude adds to a project's memory goes to the app with the next hello.
+    watchMemory(() => this.infoChanged());
     // The model picker needs the list before any session runs; Claude Code updates can change it, so ask anew.
     void listModels()
       .then(this.setModels)
@@ -34,6 +37,10 @@ export class Manager {
 
   private claude: ClaudeStatus = claudeStatus();
   private models: ModelOption[] = readJson<ModelOption[]>(paths.models, []);
+  /** What rate-limit events from any session said about the login's plan windows. */
+  private rateLimits: RateLimits = new Map();
+  /** The machine's plan usage, asked of a Claude Code started just for that: kept a little, asked once at a time. */
+  private machineUsage?: { at: number; result: Promise<Awaited<ReturnType<typeof machineUsage>>> };
   private infoListeners = new Set<() => void>();
 
   info(): WorkerInfo {
@@ -124,6 +131,7 @@ export class Manager {
       emit: this.emit,
       changed: () => this.scheduleSave(),
       models: this.setModels,
+      rateLimit: (info) => noteRateLimit(this.rateLimits, info),
       memoryPrompt: () => memoryPrompt(project),
       remember: (note) => remember(project, note),
       rewriteMemory: (memory) => setProjectMemory(project, memory),
@@ -138,11 +146,24 @@ export class Manager {
               return note.id;
             },
             preferences: (text, addressed) => {
-              setDeveloperInstructions(text);
+              usePreferences(text);
               pushUpdate({ kind: "preferences", text, addressed });
               this.infoChanged();
             },
-            projectMemory: (text) => setProjectMemory(project, text),
+            context: () => loadContext(summary.id),
+            here: { remote: loadContext(summary.id).here, project },
+            projectMemory: (remote, target, text) => {
+              const context = loadContext(summary.id);
+              const entry = context.memories.find((m) => m.remote === (remote ?? context.here) && m.project === target);
+              if (entry) entry.text = text;
+              else context.memories.push({ remote: remote ?? context.here ?? "", remoteName: context.remotes.find((r) => r.id === remote)?.name ?? "", project: target, text });
+              saveContext(summary.id, context);
+              if (!remote || remote === context.here) setProjectMemory(target, text);
+              else {
+                pushUpdate({ kind: "memory", remote, project: target, text });
+                this.infoChanged();
+              }
+            },
           }),
       },
       linear: {
@@ -156,6 +177,28 @@ export class Manager {
         },
       },
     });
+  }
+
+  /**
+   * The login's plan usage and, for a session, its cost. A running session answers from its own Claude; else a
+   * Claude Code started for the purpose does (one at a time, the answer kept for 30 s). If neither can, the
+   * rate-limit events seen during turns stand in.
+   */
+  private async usage(sessionId?: string) {
+    const s = sessionId ? this.session(sessionId) : undefined;
+    const cost = s?.summary.costUsd;
+    const own = await s?.planUsage().catch(() => undefined);
+    if (own) return toUsage(own, own.session.total_cost_usd || cost, { added: own.session.total_lines_added, removed: own.session.total_lines_removed });
+    if (!this.machineUsage || Date.now() - this.machineUsage.at > 30_000) {
+      this.machineUsage = { at: Date.now(), result: machineUsage() };
+    }
+    try {
+      return toUsage(await this.machineUsage.result, cost);
+    } catch (e) {
+      this.machineUsage = undefined;
+      console.error(`couldn't read Claude's usage: ${e}`);
+      return usageFromEvents(this.rateLimits, cost);
+    }
   }
 
   /** Claude Code listed its models: keep them (across restarts too) for the app's model picker. */
@@ -220,18 +263,17 @@ export class Manager {
       case "session.create":
         return { session: await this.create(command) };
       case "session.send":
-        return { queued: await this.session(command.sessionId).send(command.text, command.now ?? false) };
+        if (!command.text.trim() && !command.attachments?.length) throw new Error("Nothing to send");
+        return { queued: await this.session(command.sessionId).send(command.text, command.now ?? false, undefined, command.attachments) };
       case "session.retro":
         return { session: await this.retro(command) };
       case "updates.ack":
         ackUpdates(command.ids);
         return {};
       case "memory.get":
-        return { developer: developerInstructions(), project: command.project ? projectMemory(command.project) : undefined };
-      case "memory.set":
-        if (command.scope === "developer") setDeveloperInstructions(command.text);
-        else if (command.project && this.project(command.project)) setProjectMemory(command.project, command.text);
-        else throw new Error(`unknown project ${command.project ?? ""}`);
+        return { project: command.project ? legacyProjectMemory(command.project) : undefined };
+      case "memory.sync":
+        syncMemory(command);
         return {};
       case "session.sendNow":
         await this.session(command.sessionId).sendNow(command.messageId);
@@ -247,6 +289,10 @@ export class Manager {
       case "session.rename":
         this.session(command.sessionId).update({ title: command.title.trim() });
         return {};
+      case "session.commands":
+        return { commands: await this.session(command.sessionId).commandList() };
+      case "usage.get":
+        return { usage: await this.usage(command.sessionId) };
       case "session.interrupt":
         await this.session(command.sessionId).interrupt();
         return {};
@@ -283,6 +329,7 @@ export class Manager {
     const id = crypto.randomUUID();
     const dir = makeRetroDir(id);
     saveBrief(id, retroBrief({ project: finished.project, preferences: cmd.preferences, notes: cmd.notes, projectMemory: projectMemory(finished.project) }));
+    saveContext(id, { remotes: cmd.remotes ?? [], memories: cmd.memories ?? [], here: cmd.remote });
     const prompt = retroPrompt(finished);
     const now = new Date().toISOString();
     const summary: SessionSummary = {

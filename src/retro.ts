@@ -6,7 +6,7 @@
 // What a retro produces for the app (notes, new preferences) waits in `paths.updates` until the app
 // confirms it has it: the app may be disconnected while a retro runs.
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
-import type { ClientUpdate, LoggedMessage, RetroNote, SessionSummary } from "@harness/protocol";
+import type { ClientUpdate, LoggedMessage, ProjectMemoryEntry, RemoteInfo, RetroNote, SessionSummary } from "@harness/protocol";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -36,7 +36,17 @@ const clip = (text: string, max: number) => (text.length <= max ? text : `${text
 
 function blockText(content: unknown): string {
   if (typeof content === "string") return content;
-  if (Array.isArray(content)) return content.map((b) => (typeof b === "object" && b && "text" in b ? String(b.text) : "")).join("\n");
+  if (Array.isArray(content)) {
+    return content
+      .map((b) => {
+        if (typeof b !== "object" || !b) return "";
+        if ("text" in b) return String(b.text);
+        if (b.type === "image") return "[image]";
+        if (b.type === "file") return `[file: ${String(b.name)}]`;
+        return "";
+      })
+      .join("\n");
+  }
   return JSON.stringify(content ?? "");
 }
 
@@ -92,6 +102,27 @@ export function removeRetroDir(id: string) {
   rmSync(retroDir(id), { recursive: true, force: true });
 }
 
+/**
+ * The machines and project memories the app sent with the retro, kept with it (it may resume after a restart) and
+ * updated as the retro changes them.
+ */
+export interface RetroContext {
+  remotes: RemoteInfo[];
+  memories: ProjectMemoryEntry[];
+  /** The app's id for this machine. */
+  here?: string;
+}
+export function saveContext(id: string, context: RetroContext) {
+  writeFileSync(join(retroDir(id), "context.json"), JSON.stringify(context, null, 2));
+}
+export function loadContext(id: string): RetroContext {
+  try {
+    return JSON.parse(readFileSync(join(retroDir(id), "context.json"), "utf8")) as RetroContext;
+  } catch {
+    return { remotes: [], memories: [] };
+  }
+}
+
 /** The retro's instructions are kept with it, so the chat can resume after a worker restart. */
 export function saveBrief(id: string, brief: string) {
   writeFileSync(join(retroDir(id), "brief.md"), brief);
@@ -106,7 +137,7 @@ You are running a retrospective on a chat the developer just finished, inside Vo
 
 The goal is that their next chats go smoother. A problem seen once might be a fluke, so it only becomes a note; a problem that keeps coming back deserves a standing fix in their preferences (instructions every session on every machine starts with).
 
-1. Read the transcript. Find what went wrong or wasted time: corrections from the developer, failed commands, the wrong tool (e.g. raw git where they wanted gh), auth or environment problems (e.g. gcloud only works inside nix develop), retries, wrong assumptions, permission friction, misunderstood asks.
+1. Read the transcript. A developer message that starts "My notes on what you wrote:" is their line-by-line review: each quoted passage of Claude's with their note on it is direct feedback, so weigh it most. Find what went wrong or wasted time: corrections from the developer, failed commands, the wrong tool (e.g. raw git where they wanted gh), auth or environment problems (e.g. gcloud only works inside nix develop), retries, wrong assumptions, permission friction, misunderstood asks.
 2. For each problem, call \`record_issue\` once. Word the issue generally, so the same problem in another chat or project matches it ("Ran gcloud outside nix develop; it only works inside"), not as a story of this chat. If an earlier note below is the same problem, pass its id as \`repeats\`.
 3. Compare their preferences (below) with this chat: any that the developer contradicted or asked differently this time, that didn't work, that are obsolete, or that conflict with each other.
 4. Reply to the developer, briefly:
@@ -117,7 +148,7 @@ The goal is that their next chats go smoother. A problem seen once might be a fl
    Problems seen only once get no proposal: they're notes until they come back.
    Refer to earlier chats by their titles, never by note ids (the developer doesn't see those).
 5. Wait for their answer. Change the preferences only with their yes, with \`update_preferences\`: the full new text, their own wording kept for everything else, short bullets grouped by topic, anything specific to one project under a "## <project>" heading. Pass the ids of the notes the change addresses so they stop coming up.
-6. Something only this project needs (a command, a path, how auth works here) can go in the project memory instead, again with their yes: \`rewrite_project_memory\` with the full new memory.`;
+6. Something only one project needs (a command, a path, how auth works there) belongs in that project's memory instead, again with their yes. Memory is kept per machine and project, since the same project can need different things on different machines (a laptop and a cloud VM, say). \`list_remotes\` shows every machine and its projects, \`get_project_memory\` reads one, and \`update_project_memory\` replaces one with the full new text: this chat's project on this machine by default, any other machine and project when the fix belongs there too. Say which machines and projects a change is for when you ask.`;
 
 /** The retro's instructions with what it compares against: the preferences, earlier notes, project memory. */
 export function retroBrief(opts: { project: string; preferences: string; notes: RetroNote[]; projectMemory: string }): string {
@@ -146,10 +177,20 @@ ${transcriptText(finished.id)}
 export interface RetroSink {
   note(issue: string, detail?: string, repeats?: string): string;
   preferences(text: string, addressed: string[]): void;
-  projectMemory(text: string): void;
+  /** The machines and memories the app sent, and the chat's own machine and project (the defaults). */
+  context(): RetroContext;
+  here: { remote?: string; project: string };
+  /** Replace one project's memory on one machine (`remote` absent: this machine). */
+  projectMemory(remote: string | undefined, project: string, text: string): void;
 }
 
-export const RETRO_TOOL_NAMES = ["mcp__retro__record_issue", "mcp__retro__update_preferences", "mcp__retro__rewrite_project_memory"];
+export const RETRO_TOOL_NAMES = [
+  "mcp__retro__record_issue",
+  "mcp__retro__update_preferences",
+  "mcp__retro__list_remotes",
+  "mcp__retro__get_project_memory",
+  "mcp__retro__update_project_memory",
+];
 
 const ok = (text: string) => ({ content: [{ type: "text" as const, text }] });
 
@@ -182,12 +223,45 @@ export function retroServer(sink: RetroSink) {
         },
       ),
       tool(
-        "rewrite_project_memory",
-        "Replace this project's memory (facts every session in this project starts with). Only after the developer said yes.",
-        { memory: z.string().max(30_000).describe("The full new memory, markdown") },
-        async ({ memory }) => {
-          sink.projectMemory(memory);
-          return ok("project memory replaced (the previous version is kept)");
+        "list_remotes",
+        "List every machine the developer works on (connected or not) with its projects, and which project memories exist.",
+        {},
+        async () => {
+          const { remotes, memories } = sink.context();
+          const lines = remotes.map((r) => {
+            const projects = r.projects.map((p) => {
+              const m = memories.find((x) => x.remote === r.id && x.project === p);
+              return `${p}${m?.text.trim() ? ` (memory: ${m.text.trim().split("\n").length} lines)` : " (no memory)"}`;
+            });
+            const here = r.id === sink.here.remote ? " ← this chat's machine" : "";
+            return `- ${r.name} [remote ${r.id}]${r.connected ? "" : " (not connected)"}${here}: ${projects.join(", ") || "no projects"}`;
+          });
+          return ok(lines.join("\n") || "No machines known.");
+        },
+      ),
+      tool(
+        "get_project_memory",
+        "Read one project's memory on one machine. Defaults to this chat's project on this chat's machine.",
+        { remote: z.string().optional().describe("The machine's remote id from list_remotes"), project: z.string().optional() },
+        async ({ remote, project }) => {
+          const r = remote ?? sink.here.remote;
+          const p = project ?? sink.here.project;
+          const m = sink.context().memories.find((x) => x.remote === r && x.project === p);
+          return ok(m?.text.trim() || `The "${p}" memory on that machine is empty.`);
+        },
+      ),
+      tool(
+        "update_project_memory",
+        "Replace one project's memory on one machine with the full new text. Only after the developer said yes. Defaults to this chat's project on this chat's machine; call it once per machine and project to change several.",
+        {
+          memory: z.string().max(30_000).describe("The full new memory, markdown"),
+          remote: z.string().optional().describe("The machine's remote id from list_remotes"),
+          project: z.string().optional(),
+        },
+        async ({ memory, remote, project }) => {
+          const p = project ?? sink.here.project;
+          sink.projectMemory(remote ?? sink.here.remote, p, memory);
+          return ok(`saved; the app keeps it and gives it to the "${p}" sessions on that machine`);
         },
       ),
     ],

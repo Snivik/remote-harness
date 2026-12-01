@@ -1,20 +1,47 @@
 // What every session on this machine starts out knowing, beyond the repository itself:
 //
-// * the developer's instructions: one prompt the person writes in the app (the app keeps it and pushes it to
-//   every machine), e.g. "use gh rather than raw git for anything GitHub";
+// * the developer's preferences: one prompt the person writes in the app, e.g. "use gh rather than raw git";
 // * a memory per project: facts Claude learned working there (how gcloud auth works, which commands to run),
 //   added with the `remember` tool as it goes; a retro can rewrite it.
 //
-// Both go into each session's system prompt when Claude starts (or resumes). Claude Code's own memory doesn't
-// carry across sessions here: every session runs in its own worktree, which Claude Code sees as a new project.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+// The app keeps both (a machine may be a throwaway VM) and sends them here when it connects (`memory.sync`);
+// this machine holds them in memory only. What Claude adds goes back to the app as an update, the only thing
+// kept on disk here until the app has it. Both go into each session's system prompt when Claude starts.
+//
+// Machines from before kept memory in files (~/.agent-harness/memory/<project>.md); the app takes those over
+// once (`memory.get`), and they're no longer written.
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths } from "./config";
+import { pushUpdate } from "./retro";
 
 /** Longest memory or instructions kept, in characters; beyond this Claude is asked to consolidate. */
 export const MEMORY_LIMIT = 24_000;
 
-function readText(file: string): string {
+let developer = "";
+const projects = new Map<string, string>();
+/** Called when a project's memory changes here, so the app hears of it promptly. */
+let onChange: () => void = () => {};
+
+export const developerInstructions = () => developer;
+export const projectMemory = (project: string) => projects.get(project) ?? "";
+export const watchMemory = (listener: () => void) => (onChange = listener);
+
+/** The app's copy: replaces what this machine holds. */
+export function syncMemory(next: { developer: string; projects: Record<string, string> }) {
+  developer = next.developer;
+  projects.clear();
+  for (const [name, text] of Object.entries(next.projects)) projects.set(name, text);
+}
+
+/** New preferences a retro agreed with the developer: in use here at once (the app keeps them). */
+export const usePreferences = (text: string) => {
+  developer = text;
+};
+
+/** What the memory file for `project` held, from before the app kept memory. */
+export function legacyProjectMemory(project: string): string {
+  const file = join(paths.memory, `${project.replace(/[^\w.-]/g, "_")}.md`);
   try {
     return existsSync(file) ? readFileSync(file, "utf8") : "";
   } catch {
@@ -22,33 +49,19 @@ function readText(file: string): string {
   }
 }
 
-function writeText(file: string, text: string) {
-  mkdirSync(paths.memory, { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, file);
-}
-
-const projectFile = (project: string) => join(paths.memory, `${project.replace(/[^\w.-]/g, "_")}.md`);
-
-export const developerInstructions = () => readText(paths.developer);
-export const setDeveloperInstructions = (text: string) => writeText(paths.developer, text.trim() ? `${text.trim()}\n` : "");
-
-export const projectMemory = (project: string) => readText(projectFile(project));
-
-/** Replace a project's memory; the version before is kept next to it (`<project>.md.prev`). */
+/** Replace a project's memory here, and tell the app (which keeps it). */
 export function setProjectMemory(project: string, text: string) {
-  const file = projectFile(project);
-  const before = readText(file);
-  if (before) writeText(`${file}.prev`, before);
-  writeText(file, text.trim() ? `${text.trim()}\n` : "");
+  const next = text.trim() ? `${text.trim()}\n` : "";
+  projects.set(project, next);
+  pushUpdate({ kind: "memory", project, text: next });
+  onChange();
 }
 
 /** Add one fact to a project's memory, dated. */
 export function remember(project: string, note: string) {
   const line = `- ${note.trim().replace(/\n+/g, " ")} (${new Date().toISOString().slice(0, 10)})`;
   const before = projectMemory(project).trimEnd();
-  writeText(projectFile(project), `${before ? `${before}\n` : ""}${line}\n`);
+  setProjectMemory(project, `${before ? `${before}\n` : ""}${line}`);
 }
 
 // ---------------------------------------------------------------- the prompt

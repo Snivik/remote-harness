@@ -1,5 +1,18 @@
-import { query, type HookInput, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import {
+  query,
+  type HookInput,
+  type McpSdkServerConfigWithInstance,
+  type Query,
+  type SDKControlGetUsageResponse,
+  type SDKMessage,
+  type SDKRateLimitInfo,
+  type SDKUserMessage,
+  type SettingSource,
+  type SlashCommand,
+} from "@anthropic-ai/claude-agent-sdk";
 import type {
+  Attachment,
+  CommandInfo,
   EffortLevel,
   LinkKind,
   ModelOption,
@@ -14,6 +27,8 @@ import { EventLog } from "./eventlog";
 import { prNumber, prUrlIn } from "./github";
 import { RETRO_TOOL_NAMES } from "./retro";
 import { HARNESS_INSTRUCTIONS, HARNESS_TOOL_NAMES, harnessServer } from "./tools";
+import { toCommands } from "./usage";
+import { attachmentBlocks, type ContentBlock } from "./attachments";
 
 /** Minimal async queue used as the session's streaming input. */
 class InputQueue implements AsyncIterable<SDKUserMessage> {
@@ -57,28 +72,37 @@ const modelOption = (m: Awaited<ReturnType<Query["supportedModels"]>>[number]): 
 });
 
 /**
- * Ask this machine's Claude Code which models it offers (what its /model picker lists), without a session:
- * it starts Claude Code, reads the list from its handshake and closes it. No prompt is sent.
+ * Start Claude Code without a session to ask it something its handshake knows (models, commands, plan usage),
+ * then close it. No prompt is sent.
  */
-export async function listModels(): Promise<ModelOption[]> {
+export async function handshake<T>(cwd: string, settingSources: SettingSource[], ask: (q: Query) => Promise<T>, timeoutMs = 30_000): Promise<T> {
   const input = new InputQueue();
   const q = query({
     prompt: input,
     options: {
-      cwd: process.env.HOME,
-      settingSources: ["user"],
+      cwd,
+      settingSources,
       stderr: () => {},
       ...(CLAUDE_PATH ? { pathToClaudeCodeExecutable: CLAUDE_PATH } : {}),
     },
   });
-  const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out")), 30_000));
+  const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out")), timeoutMs));
   try {
-    return (await Promise.race([q.supportedModels(), timeout])).map(modelOption);
+    return await Promise.race([ask(q), timeout]);
   } finally {
     input.close();
     q.close?.();
   }
 }
+
+/** Which models this machine's Claude Code offers (what its /model picker lists). */
+export async function listModels(): Promise<ModelOption[]> {
+  return (await handshake(process.env.HOME ?? "/", ["user"], (q) => q.supportedModels())).map(modelOption);
+}
+
+/** This machine's Claude plan usage (Claude Code's /usage data), without a session. */
+export const machineUsage = () =>
+  handshake(process.env.HOME ?? "/", ["user"], (q) => q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }), 20_000);
 
 const TICKET_IN_BRANCH = /(?:^|[/_-])([a-z][a-z0-9]{1,9}-\d+)(?=$|[/_-])/i;
 const LINEAR_URL = /https?:\/\/linear\.app\/([\w-]+)\/issue\/([a-z][a-z0-9]{1,9}-\d+)/i;
@@ -107,6 +131,8 @@ export interface SessionHooks {
   retro?: { brief(): string; server(): McpSdkServerConfigWithInstance };
   /** The project's Linear workspace, so bare ticket ids can link; `learn` records one seen in a link. */
   linear?: { workspace(): string | undefined; learn(workspace: string): void };
+  /** Claude Code said how full a plan rate-limit window is (the login's, shared by every session). */
+  rateLimit?: (info: SDKRateLimitInfo) => void;
 }
 
 export class Session {
@@ -120,6 +146,11 @@ export class Session {
   private permissions = new Map<string, { request: PermissionRequest; resolve: (allow: boolean, message?: string) => void }>();
   private emit: Emit;
   private changed: () => void;
+  /** The slash commands Claude Code offers here, as it last said (at start, and when skills change). */
+  private commands?: SlashCommand[];
+  /** Which of them are skills, and which only work in a terminal: from Claude's init message. */
+  private skillNames = new Set<string>();
+  private terminalOnly = new Set<string>();
 
   /** `summary.permissionMode` must be set: the project's mode, or the one chosen for this session. */
   constructor(
@@ -172,12 +203,20 @@ export class Session {
    * Send a user message. While a turn is in progress it waits in the queue (`now` stops the turn instead and
    * sends it next). Returns the queued message's id, or undefined when it went straight in.
    */
-  async send(text: string, now = false, prompt?: string): Promise<string | undefined> {
+  async send(text: string, now = false, prompt?: string, attachments: Attachment[] = []): Promise<string | undefined> {
     if (!this.busy) {
-      this.dispatch(text, prompt);
+      this.dispatch(text, prompt, attachments);
       return undefined;
     }
-    const message = { id: crypto.randomUUID(), text, prompt, at: new Date().toISOString() };
+    const message = {
+      id: crypto.randomUUID(),
+      text,
+      prompt,
+      at: new Date().toISOString(),
+      ...(attachments.length ? { attachments: attachments.map(({ name, mediaType }) => ({ name, mediaType })) } : {}),
+    };
+    // The files wait here, not in the summary the app gets with every change.
+    if (attachments.length) this.queuedFiles.set(message.id, attachments);
     const queued = this.summary.queued ?? [];
     this.update({ queued: now ? [message, ...queued] : [...queued, message] });
     if (now) await this.interrupt();
@@ -195,15 +234,25 @@ export class Session {
   }
 
   unqueue(messageId: string) {
+    this.queuedFiles.delete(messageId);
     this.update({ queued: (this.summary.queued ?? []).filter((m) => m.id !== messageId) });
   }
 
-  /** The message goes in now: (re)start Claude if needed, and flip the status to working. */
-  private dispatch(text: string, prompt = text) {
-    this.record({ type: "user", message: { role: "user", content: text }, harness: true });
+  /** Files of queued messages, by message id. */
+  private queuedFiles = new Map<string, Attachment[]>();
+
+  /**
+   * The message goes in now: (re)start Claude if needed, and flip the status to working. Attachments go in as
+   * content blocks before the text; the transcript records images in full and other files by name.
+   */
+  private dispatch(text: string, prompt = text, attachments: Attachment[] = []) {
+    const files = attachments.length ? attachmentBlocks(this.summary.id, attachments) : undefined;
+    const shown: string | ContentBlock[] = files ? [...files.shown, { type: "text", text }] : text;
+    const sent: string | ContentBlock[] = files ? [...files.sent, { type: "text", text: prompt || "(See the attached files.)" }] : prompt;
+    this.record({ type: "user", message: { role: "user", content: shown }, harness: true });
     this.noticeTicket(text, true);
     if (!this.q) this.start();
-    this.input!.push({ type: "user", message: { role: "user", content: prompt }, parent_tool_use_id: null });
+    this.input!.push({ type: "user", message: { role: "user", content: sent as SDKUserMessage["message"]["content"] }, parent_tool_use_id: null });
     if (this.summary.phase !== "working") this.phaseBeforeTurn = this.summary.phase;
     this.busy = true;
     // Whatever Claude last reported (blocked on a question, idle, done) no longer holds once you've answered.
@@ -222,7 +271,9 @@ export class Session {
     const [next, ...rest] = this.summary.queued ?? [];
     if (!next) return;
     this.update({ queued: rest });
-    this.dispatch(next.text, next.prompt);
+    const files = this.queuedFiles.get(next.id) ?? [];
+    this.queuedFiles.delete(next.id);
+    this.dispatch(next.text, next.prompt, files);
   }
 
   async interrupt() {
@@ -320,6 +371,35 @@ export class Session {
       .supportedModels()
       .then((models) => this.hooks.models?.(models.map(modelOption)))
       .catch(() => {});
+    void q
+      .supportedCommands()
+      .then((commands) => (this.commands = commands))
+      .catch(() => {});
+  }
+
+  /**
+   * The slash commands Claude Code offers in this session. Without a running Claude, ask one started in the
+   * worktree (so the project's own skills count) and keep the answer.
+   */
+  async commandList(): Promise<CommandInfo[]> {
+    if (!this.commands || !this.skillNames.size) {
+      if (this.q) {
+        this.commands = await this.q.supportedCommands();
+      } else {
+        // reloadSkills is harmless here: this Claude Code exists only to answer.
+        const [commands, skills] = await handshake(this.summary.worktreePath, ["user", "project", "local"], (h) =>
+          Promise.all([h.supportedCommands(), h.reloadSkills()]),
+        );
+        this.commands = commands;
+        this.skillNames = new Set(skills.skills.map((k) => k.name));
+      }
+    }
+    return toCommands(this.commands, this.skillNames, this.terminalOnly);
+  }
+
+  /** Claude Code's /usage data from this session's running Claude, if there is one. */
+  async planUsage(): Promise<SDKControlGetUsageResponse | undefined> {
+    return this.q?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
   }
 
   /** Ask Claude Code how full the context window is (what /context shows). */
@@ -379,6 +459,8 @@ export class Session {
     if (msg.type === "system") {
       switch (msg.subtype) {
         case "init":
+          this.skillNames = new Set(msg.skills);
+          this.terminalOnly = new Set(msg.terminal_slash_commands ?? []);
           this.update({
             activeModel: msg.model,
             permissionMode: msg.permissionMode as PermissionMode,
@@ -393,6 +475,9 @@ export class Session {
           return;
         case "compact_boundary":
           if (this.q) void this.refreshContext(this.q);
+          return;
+        case "commands_changed":
+          this.commands = msg.commands;
           return;
         case "session_state_changed": {
           const patch: Partial<SessionSummary> = { state: msg.state };
@@ -417,9 +502,15 @@ export class Session {
       }
       return;
     }
+    if (msg.type === "rate_limit_event") {
+      this.hooks.rateLimit?.(msg.rate_limit_info);
+      return;
+    }
     if (msg.type === "result") {
       this.busy = false;
       const patch: Partial<SessionSummary> = {};
+      // The running total for the chat (a resumed session carries on from what it had).
+      if (msg.total_cost_usd > 0) patch.costUsd = msg.total_cost_usd;
       if (this.summary.state === "running") patch.state = "idle";
       // Claude didn't say what it's waiting on: the turn is simply over. After merged work (a cleanup, say)
       // that means the chat is done and ready for a retro.

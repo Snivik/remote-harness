@@ -1,18 +1,25 @@
-// Machine-level chores the desktop app can ask for: Claude login and finding repos.
+// Machine-level chores the desktop app can ask for: Claude status and login.
 import type { ClaudeStatus } from "@harness/protocol";
-import { readdirSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
 import { CLAUDE_PATH } from "./session";
 
 export const WORKER_VERSION = process.env.HARNESS_WORKER_VERSION ?? "dev";
 
 const claudeBin = () => CLAUDE_PATH ?? "claude";
 
+/** Run a command; a missing program counts as a failure instead of throwing. */
+function run(cmd: string[]): { exitCode: number; stdout: string } {
+  try {
+    const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
+    return { exitCode: r.exitCode, stdout: r.stdout.toString() };
+  } catch {
+    return { exitCode: 127, stdout: "" };
+  }
+}
+
 export function claudeStatus(): ClaudeStatus {
-  const version = Bun.spawnSync([claudeBin(), "--version"], { stdout: "pipe", stderr: "pipe" });
+  const version = run([claudeBin(), "--version"]);
   if (version.exitCode !== 0) return { installed: false, loggedIn: false };
-  const status = Bun.spawnSync([claudeBin(), "auth", "status"], { stdout: "pipe", stderr: "pipe" });
+  const status = run([claudeBin(), "auth", "status"]);
   let loggedIn = false;
   let subscription: string | undefined;
   try {
@@ -79,38 +86,4 @@ export async function loginFinish(code: string): Promise<ClaudeStatus> {
   const status = claudeStatus();
   if (!status.loggedIn) throw new Error(`Login didn't complete:\n${output.slice(-800).trim()}`);
   return status;
-}
-
-// ---------------------------------------------------------------- repos
-
-const SKIP = new Set(["node_modules", "Library", ".cache", ".Trash", "target", "dist", ".agent-harness", ".git"]);
-
-export function findRepos(root = homedir(), depth = 3): string[] {
-  const start = resolve(root.replace(/^~(?=$|\/)/, homedir()));
-  const found: string[] = [];
-  const walk = (dir: string, left: number) => {
-    let entries: string[];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      return;
-    }
-    if (entries.includes(".git")) {
-      found.push(dir);
-      return;
-    }
-    if (left === 0) return;
-    for (const name of entries) {
-      if (name.startsWith(".") || SKIP.has(name)) continue;
-      const path = join(dir, name);
-      try {
-        if (statSync(path).isDirectory()) walk(path, left - 1);
-      } catch {
-        // unreadable: skip
-      }
-      if (found.length >= 300) return;
-    }
-  };
-  walk(start, depth);
-  return found.sort();
 }

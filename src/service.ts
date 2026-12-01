@@ -14,8 +14,12 @@ export const PID_FILE = join(HOME, "worker.pid");
 const DETACHED_MARKER = join(HOME, "detached");
 
 function sh(cmd: string[]): { ok: boolean; out: string } {
-  const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
-  return { ok: r.exitCode === 0, out: `${r.stdout.toString()}${r.stderr.toString()}`.trim() };
+  try {
+    const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
+    return { ok: r.exitCode === 0, out: `${r.stdout.toString()}${r.stderr.toString()}`.trim() };
+  } catch (e) {
+    return { ok: false, out: `${cmd[0]}: ${(e as Error).message}` }; // not installed (e.g. no loginctl)
+  }
 }
 
 /** The command the service runs: this bun binary and this script (works for the bundled single file too). */
@@ -108,7 +112,7 @@ const unitPath = () => join(homedir(), ".config", "systemd", "user", UNIT);
 function unit(): string {
   const quote = (a: string) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
   return `[Unit]
-Description=agent-harness worker
+Description=Vovka worker
 After=network-online.target
 
 [Service]
@@ -163,7 +167,7 @@ export function install(): string[] {
       writeFileSync(DETACHED_MARKER, "");
       startDetached();
       notes.push(
-        `Lingering isn't allowed for ${process.env.USER}, so the worker runs detached instead of under systemd. It keeps running after you disconnect but won't start by itself after a reboot; Agent Harness restarts it when it connects. An admin can fix that with \`sudo loginctl enable-linger ${process.env.USER}\`.`,
+        `Lingering isn't allowed for ${process.env.USER}, so the worker runs detached instead of under systemd. It keeps running after you disconnect but won't start by itself after a reboot; Vovka restarts it when it connects. An admin can fix that with \`sudo loginctl enable-linger ${process.env.USER}\`.`,
       );
     }
   } else {
@@ -245,13 +249,38 @@ function pidAlive(): boolean {
   }
 }
 
-/** Whether a worker answers on the socket right now. */
-export async function answering(timeoutMs = 1500): Promise<boolean> {
+/** Whether something accepts connections on the worker's socket (even a worker that's stuck). */
+export async function listening(timeoutMs = 1500): Promise<boolean> {
   if (!existsSync(paths.socket)) return false;
   const attempt = Bun.connect({ unix: paths.socket, socket: { data() {}, open(s) { s.end(); } } })
     .then(() => true)
     .catch(() => false);
   return Promise.race([attempt, Bun.sleep(timeoutMs).then(() => false)]);
+}
+
+/** Whether a worker answers on the socket right now: it sends its hello. A stuck worker accepts but never does. */
+export async function answering(timeoutMs = 2000): Promise<boolean> {
+  if (!existsSync(paths.socket)) return false;
+  return new Promise<boolean>((done) => {
+    const timer = setTimeout(() => done(false), timeoutMs);
+    Bun.connect({
+      unix: paths.socket,
+      socket: {
+        data(s) {
+          clearTimeout(timer);
+          s.end();
+          done(true);
+        },
+        error() {
+          clearTimeout(timer);
+          done(false);
+        },
+      },
+    }).catch(() => {
+      clearTimeout(timer);
+      done(false);
+    });
+  });
 }
 
 /**
@@ -260,7 +289,8 @@ export async function answering(timeoutMs = 1500): Promise<boolean> {
  */
 export async function ensure(): Promise<string[]> {
   // A worker that was just (re)started needs a moment before it answers; don't restart it again.
-  for (let i = 0; i < 12; i++) {
+  // One that is running but stays silent is stuck, and gets restarted.
+  for (let i = 0; i < 6; i++) {
     if (await answering()) return ["The worker is running."];
     if (!status().running) break;
     await Bun.sleep(250);

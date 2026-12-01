@@ -46,12 +46,15 @@ export function startServer(manager: Manager, path: string) {
     const parsed = ClientFrame.safeParse(parseJson(line));
     if (!parsed.success) return;
     const frame = parsed.data;
-    if (frame.type === "ping") return;
+    // Answer pings so the app can tell a stuck worker from a quiet one.
+    if (frame.type === "ping") return write(socket, { type: "pong" });
     try {
       const data = await manager.handle(frame.command);
       write(socket, { type: "result", requestId: frame.requestId, ok: true, data });
     } catch (err) {
-      write(socket, { type: "result", requestId: frame.requestId, ok: false, error: String((err as Error).message ?? err) });
+      const error = String((err as Error).message ?? err);
+      console.error(`${new Date().toISOString()} ${frame.command.type} failed: ${error}`);
+      write(socket, { type: "result", requestId: frame.requestId, ok: false, error });
     }
   };
 

@@ -9,8 +9,9 @@ import { Manager } from "./manager";
 import { attach, request, startServer } from "./server";
 import * as service from "./service";
 import { WORKER_VERSION } from "./machine";
+import { findReposNow, listFolderNow } from "./scan";
 
-const USAGE = `harness-worker — runs Claude Code sessions for agent-harness
+const USAGE = `harness-worker — runs Claude Code sessions for Vovka
 
   serve [--name NAME]                                    run the worker in the foreground
   attach                                                 bridge the worker's socket to stdin/stdout (the app uses this over SSH)
@@ -37,6 +38,7 @@ const { values, positionals } = parseArgs({
     branch: { type: "string" },
     "permission-mode": { type: "string" },
     "delete-branch": { type: "boolean" },
+    hidden: { type: "boolean" },
     help: { type: "boolean", short: "h" },
   },
 });
@@ -66,7 +68,7 @@ async function resolveId(prefix: string): Promise<string> {
 
 async function serve() {
   // The worker orchestrates every session on this machine, so there is only ever one.
-  if (await service.answering()) {
+  if (await service.listening()) {
     console.log("A worker is already running on this machine; not starting another.");
     return;
   }
@@ -98,6 +100,15 @@ async function main() {
       return serve();
     case "attach":
       return attach(paths.socket);
+    // Internal: folder reads for the Projects browser, run by the worker as a child it can time out.
+    case "scan list":
+      try {
+        return console.log(JSON.stringify(listFolderNow(rest[0] ?? "~", values.hidden === true)));
+      } catch (e) {
+        return console.log(JSON.stringify({ error: String((e as Error).message ?? e) }));
+      }
+    case "scan repos":
+      return findReposNow(rest[0] ?? "~", Number(rest[1] ?? 3), (line) => console.log(line));
     case "project add": {
       const [name, repo] = rest;
       if (!name || !repo) throw new Error("usage: project add <name> <repo-path>");

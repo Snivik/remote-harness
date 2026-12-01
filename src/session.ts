@@ -1,6 +1,8 @@
-import { query, type Query, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { query, type HookInput, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type {
+  EffortLevel,
   LinkKind,
+  ModelOption,
   Phase,
   PermissionMode,
   PermissionRequest,
@@ -10,6 +12,7 @@ import type {
 } from "@harness/protocol";
 import { EventLog } from "./eventlog";
 import { prNumber, prUrlIn } from "./github";
+import { RETRO_TOOL_NAMES } from "./retro";
 import { HARNESS_INSTRUCTIONS, HARNESS_TOOL_NAMES, harnessServer } from "./tools";
 
 /** Minimal async queue used as the session's streaming input. */
@@ -46,35 +49,115 @@ export const CLAUDE_PATH =
   [`${process.env.HOME}/.local/bin/claude`, `${process.env.HOME}/.claude/local/claude`].find((p) => Bun.file(p).size > 0) ||
   undefined;
 
+const modelOption = (m: Awaited<ReturnType<Query["supportedModels"]>>[number]): ModelOption => ({
+  value: m.value,
+  displayName: m.displayName,
+  description: m.description,
+  efforts: m.supportsEffort ? m.supportedEffortLevels : undefined,
+});
+
+/**
+ * Ask this machine's Claude Code which models it offers (what its /model picker lists), without a session:
+ * it starts Claude Code, reads the list from its handshake and closes it. No prompt is sent.
+ */
+export async function listModels(): Promise<ModelOption[]> {
+  const input = new InputQueue();
+  const q = query({
+    prompt: input,
+    options: {
+      cwd: process.env.HOME,
+      settingSources: ["user"],
+      stderr: () => {},
+      ...(CLAUDE_PATH ? { pathToClaudeCodeExecutable: CLAUDE_PATH } : {}),
+    },
+  });
+  const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out")), 30_000));
+  try {
+    return (await Promise.race([q.supportedModels(), timeout])).map(modelOption);
+  } finally {
+    input.close();
+    q.close?.();
+  }
+}
+
 const TICKET_IN_BRANCH = /(?:^|[/_-])([a-z][a-z0-9]{1,9}-\d+)(?=$|[/_-])/i;
+const LINEAR_URL = /https?:\/\/linear\.app\/([\w-]+)\/issue\/([a-z][a-z0-9]{1,9}-\d+)/i;
+const TICKET_ID = /\b([A-Z][A-Z0-9]{1,9}-\d+)\b/;
+/** Things shaped like ticket ids that aren't. */
+const NOT_TICKETS = /^(UTF|ISO|SHA|RFC|CVE|HTTP|TLS|AES|RSA|GPT|ES|PEP|IPV|X)-/;
 const CI_COMMAND = /\bgh\s+(pr\s+checks|run\s+(watch|view|list))\b|\bci\b.*\bstatus\b/;
 const REVIEW_COMMAND = /\bgh\s+(pr\s+view\b.*--comments|api\b.*\/(comments|reviews))|greptile|coderabbit/i;
 const EDIT_TOOLS = new Set(["Edit", "Write", "NotebookEdit", "MultiEdit"]);
 
-export interface SessionOptions {
-  model?: string;
-  permissionMode: PermissionMode;
-}
-
 type Emit = (event: WorkerEvent) => void;
+
+const firstLine = (text: string | undefined) => text?.split("\n")[0]?.trim().slice(0, 160) ?? "";
+
+export interface SessionHooks {
+  emit: Emit;
+  /** The summary changed: save it. */
+  changed: () => void;
+  /** Claude Code said which models it offers. */
+  models?: (models: ModelOption[]) => void;
+  /** The developer's instructions and the project's memory, for the system prompt (read at each start). */
+  memoryPrompt?: () => string;
+  remember?: (note: string) => void;
+  rewriteMemory?: (memory: string) => void;
+  /** For a retro chat: its instructions and its tools, instead of the usual ones. */
+  retro?: { brief(): string; server(): McpSdkServerConfigWithInstance };
+  /** The project's Linear workspace, so bare ticket ids can link; `learn` records one seen in a link. */
+  linear?: { workspace(): string | undefined; learn(workspace: string): void };
+}
 
 export class Session {
   readonly log: EventLog;
   private input?: InputQueue;
   private q?: Query;
+  /** A turn is in progress: from a message going in until its result comes back. Messages sent meanwhile queue. */
+  private busy = false;
+  /** The phase before the current turn, to tell a turn that wrapped up finished work (merged, cleanup) from any other. */
+  private phaseBeforeTurn?: Phase;
   private permissions = new Map<string, { request: PermissionRequest; resolve: (allow: boolean, message?: string) => void }>();
+  private emit: Emit;
+  private changed: () => void;
 
+  /** `summary.permissionMode` must be set: the project's mode, or the one chosen for this session. */
   constructor(
     public summary: SessionSummary,
-    private opts: SessionOptions,
-    private emit: Emit,
-    private changed: () => void,
+    private hooks: SessionHooks,
   ) {
+    this.emit = hooks.emit;
+    this.changed = hooks.changed;
     this.log = new EventLog(summary.id);
     if (!summary.ticket) {
       const m = summary.branch.match(TICKET_IN_BRANCH);
       if (m?.[1]) summary.ticket = { id: m[1].toUpperCase() };
     }
+    const ws = hooks.linear?.workspace();
+    if (summary.ticket && !summary.ticket.url && ws) summary.ticket.url = `https://linear.app/${ws}/issue/${summary.ticket.id}`;
+  }
+
+  /**
+   * Pick up the ticket without waiting for Claude to report it: from a Linear link (which also teaches the
+   * project its workspace) or, with `bareIds`, an id like ENG-7296 in a PR title. Claude's report still wins.
+   */
+  noticeTicket(text: string, bareIds: boolean) {
+    const current = this.summary.ticket;
+    const link = text.match(LINEAR_URL);
+    if (link) {
+      const [, workspace, raw] = link;
+      const id = raw!.toUpperCase();
+      this.hooks.linear?.learn(workspace!);
+      if (!current || current.id === id) {
+        this.update({ ticket: { ...current, id, url: current?.url ?? `https://linear.app/${workspace}/issue/${id}` } });
+      }
+    } else if (bareIds && !current) {
+      const id = text.match(TICKET_ID)?.[1];
+      if (id && !NOT_TICKETS.test(id)) this.update({ ticket: { id } });
+    }
+    const t = this.summary.ticket;
+    const ws = this.hooks.linear?.workspace();
+    if (t && !t.url && ws) this.update({ ticket: { ...t, url: `https://linear.app/${ws}/issue/${t.id}` } });
   }
 
   get running() {
@@ -85,16 +168,84 @@ export class Session {
     return [...this.permissions.values()].map((p) => p.request);
   }
 
-  /** Send a user message, (re)starting the underlying query if needed. */
-  send(text: string) {
+  /**
+   * Send a user message. While a turn is in progress it waits in the queue (`now` stops the turn instead and
+   * sends it next). Returns the queued message's id, or undefined when it went straight in.
+   */
+  async send(text: string, now = false, prompt?: string): Promise<string | undefined> {
+    if (!this.busy) {
+      this.dispatch(text, prompt);
+      return undefined;
+    }
+    const message = { id: crypto.randomUUID(), text, prompt, at: new Date().toISOString() };
+    const queued = this.summary.queued ?? [];
+    this.update({ queued: now ? [message, ...queued] : [...queued, message] });
+    if (now) await this.interrupt();
+    return message.id;
+  }
+
+  /** Stop the current turn and send this queued message next. */
+  async sendNow(messageId: string) {
+    const queued = this.summary.queued ?? [];
+    const message = queued.find((m) => m.id === messageId);
+    if (!message) throw new Error("That message isn't queued any more");
+    this.update({ queued: [message, ...queued.filter((m) => m.id !== messageId)] });
+    if (this.busy) await this.interrupt();
+    else this.sendNext();
+  }
+
+  unqueue(messageId: string) {
+    this.update({ queued: (this.summary.queued ?? []).filter((m) => m.id !== messageId) });
+  }
+
+  /** The message goes in now: (re)start Claude if needed, and flip the status to working. */
+  private dispatch(text: string, prompt = text) {
     this.record({ type: "user", message: { role: "user", content: text }, harness: true });
+    this.noticeTicket(text, true);
     if (!this.q) this.start();
-    this.input!.push({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null });
-    this.update({ state: "running" });
+    this.input!.push({ type: "user", message: { role: "user", content: prompt }, parent_tool_use_id: null });
+    if (this.summary.phase !== "working") this.phaseBeforeTurn = this.summary.phase;
+    this.busy = true;
+    // Whatever Claude last reported (blocked on a question, idle, done) no longer holds once you've answered.
+    this.update({ state: "running", phase: "working", phaseSource: "inferred", statusLine: undefined });
+  }
+
+  /** The work is finished: every PR merged, or the turn started from finished work (needs cleanup, done). */
+  private finished(): boolean {
+    const prs = this.summary.links.filter((l) => l.pr).map((l) => l.pr!);
+    if (prs.length && prs.every((p) => p.state === "merged")) return true;
+    return this.phaseBeforeTurn === "needs_cleanup" || this.phaseBeforeTurn === "done";
+  }
+
+  /** The turn ended: send the next queued message, if any. */
+  private sendNext() {
+    const [next, ...rest] = this.summary.queued ?? [];
+    if (!next) return;
+    this.update({ queued: rest });
+    this.dispatch(next.text, next.prompt);
   }
 
   async interrupt() {
     await this.q?.interrupt();
+  }
+
+  /** Change the permission mode, model or effort; applies at once to a running Claude, else from its next start. */
+  async configure(change: { permissionMode?: PermissionMode; model?: string; effort?: EffortLevel | "" }) {
+    const patch: Partial<SessionSummary> = {};
+    if (change.permissionMode) {
+      const answer = await this.q?.setPermissionMode(change.permissionMode);
+      patch.permissionMode = answer?.mode ?? change.permissionMode;
+    }
+    if (change.model !== undefined) {
+      await this.q?.setModel(change.model || undefined);
+      patch.model = change.model || undefined;
+    }
+    if (change.effort !== undefined) {
+      await this.q?.applyFlagSettings({ effortLevel: change.effort || null });
+      patch.effort = change.effort || undefined;
+    }
+    this.update(patch);
+    if (this.q) void this.refreshContext(this.q); // a different model can have a different window
   }
 
   stop() {
@@ -106,7 +257,8 @@ export class Session {
     this.q?.close?.();
     this.q = undefined;
     this.input = undefined;
-    this.update({ state: "stopped", pendingPermissions: 0 });
+    this.busy = false;
+    this.update({ state: "stopped", pendingPermissions: 0, ...(this.summary.phase === "working" ? { phase: "idle" as const } : {}) });
   }
 
   respond(requestId: string, allow: boolean, message?: string) {
@@ -119,24 +271,40 @@ export class Session {
     const isNew = !this.summary.startedOnce;
     this.input = new InputQueue();
     const sink = {
-      status: (phase: Phase, statusLine: string) => this.update({ phase, phaseSource: "reported", statusLine }),
+      // "Idle" once the work is merged means it's finished.
+      status: (phase: Phase, statusLine: string) =>
+        this.update({ phase: phase === "idle" && this.finished() ? "done" : phase, phaseSource: "reported", statusLine }),
       ticket: (ticket: Ticket) => this.update({ ticket: { ...this.summary.ticket, ...ticket } }),
       link: (kind: LinkKind, title: string, url: string) => this.addLink(prUrlIn(url) ? "pr" : kind, title, url),
+      remember: (note: string) => this.hooks.remember?.(note),
+      rewriteMemory: (memory: string) => this.hooks.rewriteMemory?.(memory),
+    };
+    const retro = this.hooks.retro;
+    const memory = this.hooks.memoryPrompt?.() ?? "";
+    const append = retro ? retro.brief() : memory ? `${HARNESS_INSTRUCTIONS}\n\n${memory}` : HARNESS_INSTRUCTIONS;
+    const ownTools = retro ? RETRO_TOOL_NAMES : HARNESS_TOOL_NAMES;
+    // Claude Code doesn't say which effort a turn runs at, except to hooks: note it from them.
+    const noteEffort = async (input: HookInput) => {
+      const level = (input as { effort?: { level?: string } }).effort?.level as EffortLevel | undefined;
+      if (level && !(input as { agent_id?: string }).agent_id && level !== this.summary.activeEffort) this.update({ activeEffort: level });
+      return {};
     };
     this.q = query({
       prompt: this.input,
       options: {
         cwd: this.summary.worktreePath,
         ...(isNew ? { sessionId: this.summary.id } : { resume: this.summary.id }),
-        model: this.opts.model,
-        permissionMode: this.opts.permissionMode,
+        model: this.summary.model,
+        ...(this.summary.effort ? { effort: this.summary.effort } : {}),
+        permissionMode: this.summary.permissionMode ?? "default",
         settingSources: ["user", "project", "local"],
-        systemPrompt: { type: "preset", preset: "claude_code", append: HARNESS_INSTRUCTIONS },
-        mcpServers: { harness: harnessServer(sink) },
+        systemPrompt: { type: "preset", preset: "claude_code", append },
+        mcpServers: retro ? { retro: retro.server() } : { harness: harnessServer(sink) },
         agentProgressSummaries: true,
+        hooks: { PreToolUse: [{ hooks: [noteEffort] }], Stop: [{ hooks: [noteEffort] }] },
         canUseTool: async (toolName, input, { signal, title, decisionReason }) =>
-          // The harness's own reporting tools never need the user's approval.
-          HARNESS_TOOL_NAMES.includes(toolName)
+          // The harness's own tools never need the user's approval.
+          ownTools.includes(toolName)
             ? { behavior: "allow", updatedInput: input }
             : this.askPermission(toolName, input, signal, title, decisionReason),
         stderr: (line) => process.stderr.write(`[${this.summary.id.slice(0, 8)}] ${line}`),
@@ -147,6 +315,21 @@ export class Session {
     });
     this.summary.startedOnce = true;
     void this.pump(this.q);
+    const q = this.q;
+    void q
+      .supportedModels()
+      .then((models) => this.hooks.models?.(models.map(modelOption)))
+      .catch(() => {});
+  }
+
+  /** Ask Claude Code how full the context window is (what /context shows). */
+  private async refreshContext(q: Query) {
+    try {
+      const usage = await q.getContextUsage({ detail: "summary" });
+      if (usage.maxTokens > 0) this.update({ context: { used: usage.totalTokens, max: usage.maxTokens } });
+    } catch {
+      // older Claude Code, or the session ended meanwhile
+    }
   }
 
   private async pump(q: Query) {
@@ -158,7 +341,9 @@ export class Session {
       if (this.q === q) {
         this.q = undefined;
         this.input = undefined;
-        this.update({ state: "stopped" });
+        this.busy = false;
+        this.update({ state: "stopped", ...(this.summary.phase === "working" ? { phase: "idle" as const } : {}) });
+        this.sendNext();
       }
     }
   }
@@ -193,16 +378,34 @@ export class Session {
     this.record(msg);
     if (msg.type === "system") {
       switch (msg.subtype) {
+        case "init":
+          this.update({
+            activeModel: msg.model,
+            permissionMode: msg.permissionMode as PermissionMode,
+            ...((msg as { effort?: EffortLevel | null }).effort ? { activeEffort: (msg as { effort?: EffortLevel }).effort } : {}),
+          });
+          if (this.q) void this.refreshContext(this.q);
+          return;
+        case "status":
+          if (msg.permissionMode && msg.permissionMode !== this.summary.permissionMode) {
+            this.update({ permissionMode: msg.permissionMode as PermissionMode });
+          }
+          return;
+        case "compact_boundary":
+          if (this.q) void this.refreshContext(this.q);
+          return;
         case "session_state_changed": {
           const patch: Partial<SessionSummary> = { state: msg.state };
           if (msg.state === "idle" && this.summary.phaseSource === "inferred") patch.phase = "idle";
           this.update(patch);
           return;
         }
-        case "task_started":
-          return this.updateSubagent(msg.task_id, { description: msg.description, status: "running" });
+        case "task_started": {
+          const kind = msg.task_type === "local_bash" ? "command" : msg.task_type === "local_agent" || msg.subagent_type ? "agent" : "other";
+          return this.updateSubagent(msg.task_id, { description: firstLine(msg.description), kind, status: "running" });
+        }
         case "task_progress":
-          return this.updateSubagent(msg.task_id, { description: msg.description, summary: msg.summary });
+          return this.updateSubagent(msg.task_id, { description: firstLine(msg.description), summary: msg.summary });
         case "task_updated": {
           const s = msg.patch.status;
           if (!s) return;
@@ -215,11 +418,23 @@ export class Session {
       return;
     }
     if (msg.type === "result") {
-      if (this.summary.state === "running") this.update({ state: "idle" });
+      this.busy = false;
+      const patch: Partial<SessionSummary> = {};
+      if (this.summary.state === "running") patch.state = "idle";
+      // Claude didn't say what it's waiting on: the turn is simply over. After merged work (a cleanup, say)
+      // that means the chat is done and ready for a retro.
+      if (this.summary.phase === "working") {
+        patch.phase = this.finished() ? "done" : "idle";
+        if (patch.phase === "done") patch.statusLine = "Ready for a retro";
+      }
+      this.update(patch);
+      if (this.q) void this.refreshContext(this.q);
+      this.sendNext();
       return;
     }
     if (msg.type === "assistant" && msg.parent_tool_use_id === null) {
       this.inferPhase(msg);
+      this.trackContext(msg);
       for (const block of msg.message.content) {
         if (block.type !== "tool_use" || block.name !== "Bash") continue;
         const cmd = String((block.input as { command?: unknown }).command ?? "");
@@ -249,6 +464,7 @@ export class Session {
     const links = this.summary.links.filter((l) => l.url !== url);
     links.push({ kind, title, url, at: new Date().toISOString(), pr: previous?.pr });
     this.update({ links });
+    this.noticeTicket(`${url} ${title}`, kind === "pr");
   }
 
   private inferPhase(msg: Extract<SDKMessage, { type: "assistant" }>) {
@@ -268,6 +484,17 @@ export class Session {
         if (!reportedRecently) this.update({ phase, phaseSource: "inferred" });
       }
     }
+  }
+
+  /** Between the exact counts at turn ends, follow the window filling up from each reply's token usage. */
+  private trackContext(msg: Extract<SDKMessage, { type: "assistant" }>) {
+    const max = this.summary.context?.max;
+    const u = msg.message.usage as
+      | { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null }
+      | undefined;
+    if (!max || !u) return;
+    const used = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
+    if (used > 0) this.update({ context: { used, max } });
   }
 
   private updateSubagent(taskId: string, patch: Partial<SessionSummary["subagents"][number]>) {

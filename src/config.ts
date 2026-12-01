@@ -10,6 +10,16 @@ export const paths = {
   events: join(HOME, "events"),
   worktrees: join(HOME, "worktrees"),
   socket: join(HOME, "worker.sock"),
+  /** The models Claude Code offered the last time a session ran, for the app's model picker. */
+  models: join(HOME, "models.json"),
+  /** The developer's instructions, pushed by the app; part of every session's system prompt. */
+  developer: join(HOME, "developer.md"),
+  /** One memory file per project (`<project>.md`), also part of every session's system prompt. */
+  memory: join(HOME, "memory"),
+  /** Retro notes and preference changes waiting for the app to take them (see retro.ts). */
+  updates: join(HOME, "app-updates.json"),
+  /** A scratch folder per retro chat. */
+  retros: join(HOME, "retros"),
 };
 
 export interface WorkerConfig {

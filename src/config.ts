@@ -18,6 +18,10 @@ export const paths = {
   memory: join(HOME, "memory"),
   /** Retro notes and preference changes waiting for the app to take them (see retro.ts). */
   updates: join(HOME, "app-updates.json"),
+  /** Who may use this machine's MCP and where the other machines are (see access.ts); only this user can read it. */
+  access: join(HOME, "access.json"),
+  /** What the worker kept before the MCP; removed once the app sends `access.sync`. */
+  legacyPeers: join(HOME, "peers.json"),
   /** A scratch folder per retro chat. */
   retros: join(HOME, "retros"),
 };

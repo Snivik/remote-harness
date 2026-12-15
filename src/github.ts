@@ -1,10 +1,24 @@
 // PR status for PR links, via the machine's own `gh` login.
-import type { PrStatus, PrSummary } from "@harness/protocol";
+import type { PrStatus, PrSummary, StackSummary } from "@harness/protocol";
 
 const PR_URL = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)/;
 
 export function prUrlIn(text: string): string | undefined {
   return text.match(PR_URL)?.[0];
+}
+
+/** A stack's state from its PRs' (undefined: not checked yet). See StackSummary. */
+export function stackSummary(prs: (PrStatus | undefined)[]): StackSummary {
+  if (!prs.length) return "open";
+  const known = prs.filter((p): p is PrStatus => !!p);
+  if (known.length === prs.length && known.every((p) => p.state === "merged")) return "merged";
+  const open = known.filter((p) => p.state === "open" || p.state === "draft");
+  if (open.some((p) => p.mergeable === "conflicting")) return "conflicting";
+  if (open.some((p) => p.summary === "blocked")) return "blocked";
+  if (open.some((p) => p.state === "draft")) return "draft";
+  if (known.length < prs.length || open.some((p) => p.summary === "pending")) return "pending";
+  if (!open.length) return known.every((p) => p.state === "closed") ? "closed" : "merged";
+  return open.every((p) => p.summary === "ready") ? "ready" : "open";
 }
 
 export function prNumber(url: string): number | undefined {

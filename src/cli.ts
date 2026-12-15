@@ -79,8 +79,11 @@ async function serve() {
   }
   const manager = new Manager(cfg);
   const server = startServer(manager, paths.socket);
+  manager.listenForPeers();
   writeFileSync(service.PID_FILE, String(process.pid));
   console.log(`worker ${cfg.name} (${cfg.workerId}) ready · ${cfg.projects.length} project(s) · ${paths.socket}`);
+  const peer = manager.info().peer;
+  console.log(peer ? `MCP for other machines and keys at ${peer.addresses.map((a) => `http://${a.includes(":") ? `[${a}]` : a}:${peer.port}/mcp`).join(", ")}` : "no tailnet address yet: only this machine's chats reach its MCP");
 
   const shutdown = () => {
     manager.shutdown();

@@ -14,19 +14,26 @@ import type {
   Attachment,
   CommandInfo,
   EffortLevel,
+  Link,
+  LinkColour,
+  LinkIcon,
   LinkKind,
   ModelOption,
   Phase,
   PermissionMode,
   PermissionRequest,
+  Sender,
   SessionSummary,
   Ticket,
   WorkerEvent,
 } from "@harness/protocol";
-import { EventLog } from "./eventlog";
-import { prNumber, prUrlIn } from "./github";
+import { chatInstructions, fromSender } from "./mcp";
+import type { McpHttpServerConfig } from "@anthropic-ai/claude-agent-sdk";
+import { EventLog, worthLogging } from "./eventlog";
+import { prNumber, prUrlIn, stackSummary } from "./github";
 import { RETRO_TOOL_NAMES } from "./retro";
-import { HARNESS_INSTRUCTIONS, HARNESS_TOOL_NAMES, harnessServer } from "./tools";
+import { HARNESS_INSTRUCTIONS, HARNESS_TOOL_NAMES, PROJECT_FOLDER_INSTRUCTIONS, harnessServer, type NewLink } from "./tools";
+import { currentBranch } from "./git";
 import { toCommands } from "./usage";
 import { attachmentBlocks, type ContentBlock } from "./attachments";
 
@@ -100,6 +107,12 @@ export async function listModels(): Promise<ModelOption[]> {
   return (await handshake(process.env.HOME ?? "/", ["user"], (q) => q.supportedModels())).map(modelOption);
 }
 
+/** The slash commands Claude Code offers in a project (its own and skills), without a session. */
+export async function projectCommands(repoPath: string): Promise<CommandInfo[]> {
+  const [commands, skills] = await handshake(repoPath, ["user", "project", "local"], (q) => Promise.all([q.supportedCommands(), q.reloadSkills()]));
+  return toCommands(commands, new Set(skills.skills.map((k) => k.name)));
+}
+
 /** This machine's Claude plan usage (Claude Code's /usage data), without a session. */
 export const machineUsage = () =>
   handshake(process.env.HOME ?? "/", ["user"], (q) => q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }), 20_000);
@@ -125,7 +138,7 @@ export interface SessionHooks {
   models?: (models: ModelOption[]) => void;
   /** The developer's instructions and the project's memory, for the system prompt (read at each start). */
   memoryPrompt?: () => string;
-  remember?: (note: string) => void;
+  remember?: (note: string, everywhere: boolean) => void;
   rewriteMemory?: (memory: string) => void;
   /** For a retro chat: its instructions and its tools, instead of the usual ones. */
   retro?: { brief(): string; server(): McpSdkServerConfigWithInstance };
@@ -133,6 +146,10 @@ export interface SessionHooks {
   linear?: { workspace(): string | undefined; learn(workspace: string): void };
   /** Claude Code said how full a plan rate-limit window is (the login's, shared by every session). */
   rateLimit?: (info: SDKRateLimitInfo) => void;
+  /** The Vovka MCP servers this chat reaches the developer's chats through, one per machine. */
+  mcp?: (chat: { id: string; title: string; project: string }) => { servers: Record<string, McpHttpServerConfig>; machines: { server: string; name: string; here: boolean }[] };
+  /** Answer message `id` from a key (the `reply` tool); an error when it wasn't to this chat. */
+  reply?: (chat: string, id: string, message: string) => string | undefined;
 }
 
 export class Session {
@@ -143,7 +160,7 @@ export class Session {
   private busy = false;
   /** The phase before the current turn, to tell a turn that wrapped up finished work (merged, cleanup) from any other. */
   private phaseBeforeTurn?: Phase;
-  private permissions = new Map<string, { request: PermissionRequest; resolve: (allow: boolean, message?: string) => void }>();
+  private permissions = new Map<string, { request: PermissionRequest; resolve: (allow: boolean, message?: string, answers?: Record<string, string>) => void }>();
   private emit: Emit;
   private changed: () => void;
   /** The slash commands Claude Code offers here, as it last said (at start, and when skills change). */
@@ -203,15 +220,18 @@ export class Session {
    * Send a user message. While a turn is in progress it waits in the queue (`now` stops the turn instead and
    * sends it next). Returns the queued message's id, or undefined when it went straight in.
    */
-  async send(text: string, now = false, prompt?: string, attachments: Attachment[] = []): Promise<string | undefined> {
+  async send(text: string, now = false, prompt?: string, attachments: Attachment[] = [], from?: Sender): Promise<string | undefined> {
+    // Claude gets another chat's (or a key's) message with who sent it and how to answer; the transcript shows the text.
+    if (from && !prompt) prompt = fromSender(from, text);
     if (!this.busy) {
-      this.dispatch(text, prompt, attachments);
+      this.dispatch(text, prompt, attachments, from);
       return undefined;
     }
     const message = {
       id: crypto.randomUUID(),
       text,
       prompt,
+      ...(from ? { from } : {}),
       at: new Date().toISOString(),
       ...(attachments.length ? { attachments: attachments.map(({ name, mediaType }) => ({ name, mediaType })) } : {}),
     };
@@ -245,12 +265,13 @@ export class Session {
    * The message goes in now: (re)start Claude if needed, and flip the status to working. Attachments go in as
    * content blocks before the text; the transcript records images in full and other files by name.
    */
-  private dispatch(text: string, prompt = text, attachments: Attachment[] = []) {
+  private dispatch(text: string, prompt = text, attachments: Attachment[] = [], from?: Sender) {
     const files = attachments.length ? attachmentBlocks(this.summary.id, attachments) : undefined;
     const shown: string | ContentBlock[] = files ? [...files.shown, { type: "text", text }] : text;
     const sent: string | ContentBlock[] = files ? [...files.sent, { type: "text", text: prompt || "(See the attached files.)" }] : prompt;
-    this.record({ type: "user", message: { role: "user", content: shown }, harness: true });
-    this.noticeTicket(text, true);
+    this.record({ type: "user", message: { role: "user", content: shown }, harness: true, ...(from ? { from } : {}) });
+    // A ticket another chat mentions is theirs, not this chat's.
+    if (!from) this.noticeTicket(text, true);
     if (!this.q) this.start();
     this.input!.push({ type: "user", message: { role: "user", content: sent as SDKUserMessage["message"]["content"] }, parent_tool_use_id: null });
     if (this.summary.phase !== "working") this.phaseBeforeTurn = this.summary.phase;
@@ -273,7 +294,7 @@ export class Session {
     this.update({ queued: rest });
     const files = this.queuedFiles.get(next.id) ?? [];
     this.queuedFiles.delete(next.id);
-    this.dispatch(next.text, next.prompt, files);
+    this.dispatch(next.text, next.prompt, files, next.from);
   }
 
   async interrupt() {
@@ -312,10 +333,10 @@ export class Session {
     this.update({ state: "stopped", pendingPermissions: 0, ...(this.summary.phase === "working" ? { phase: "idle" as const } : {}) });
   }
 
-  respond(requestId: string, allow: boolean, message?: string) {
+  respond(requestId: string, allow: boolean, message?: string, answers?: Record<string, string>) {
     const pending = this.permissions.get(requestId);
     if (!pending) throw new Error(`no pending permission request ${requestId}`);
-    pending.resolve(allow, message);
+    pending.resolve(allow, message, answers);
   }
 
   private start() {
@@ -326,14 +347,24 @@ export class Session {
       status: (phase: Phase, statusLine: string) =>
         this.update({ phase: phase === "idle" && this.finished() ? "done" : phase, phaseSource: "reported", statusLine }),
       ticket: (ticket: Ticket) => this.update({ ticket: { ...this.summary.ticket, ...ticket } }),
-      link: (kind: LinkKind, title: string, url: string) => this.addLink(prUrlIn(url) ? "pr" : kind, title, url),
-      remember: (note: string) => this.hooks.remember?.(note),
+      link: ({ kind, title, url, ...extra }: NewLink) => this.addLink(prUrlIn(url) && kind !== "stack" ? "pr" : kind, title, url, extra),
+      unlink: (url: string) => this.removeLink(url),
+      links: () => this.summary.links.map((l) => ({ title: l.title, url: l.url })),
+      remember: (note: string, everywhere: boolean) => this.hooks.remember?.(note, everywhere),
       rewriteMemory: (memory: string) => this.hooks.rewriteMemory?.(memory),
+      reply: (id: string, message: string) => (this.hooks.reply ? this.hooks.reply(this.summary.id, id, message) : "Replies aren't available here."),
     };
     const retro = this.hooks.retro;
     const memory = this.hooks.memoryPrompt?.() ?? "";
-    const append = retro ? retro.brief() : memory ? `${HARNESS_INSTRUCTIONS}\n\n${memory}` : HARNESS_INSTRUCTIONS;
-    const ownTools = retro ? RETRO_TOOL_NAMES : HARNESS_TOOL_NAMES;
+    const vovka = retro ? undefined : this.hooks.mcp?.({ id: this.summary.id, title: this.summary.title, project: this.summary.project });
+    const own = [HARNESS_INSTRUCTIONS, this.summary.inProjectFolder ? PROJECT_FOLDER_INSTRUCTIONS : "", vovka ? chatInstructions(vovka.machines) : ""]
+      .filter(Boolean)
+      .join("\n\n");
+    const append = retro ? retro.brief() : memory ? `${own}\n\n${memory}` : own;
+    // The harness's own tools, and every tool of the Vovka MCP servers (by server name).
+    const ownTools = retro ? RETRO_TOOL_NAMES : [...HARNESS_TOOL_NAMES, ...Object.keys(vovka?.servers ?? {}).map((s) => `mcp__${s}`)];
+    // `mcp__<server>` stands for every tool of that server.
+    const isOwn = (name: string) => ownTools.some((t) => name === t || name.startsWith(`${t}__`));
     // Claude Code doesn't say which effort a turn runs at, except to hooks: note it from them.
     const noteEffort = async (input: HookInput) => {
       const level = (input as { effort?: { level?: string } }).effort?.level as EffortLevel | undefined;
@@ -348,14 +379,16 @@ export class Session {
         model: this.summary.model,
         ...(this.summary.effort ? { effort: this.summary.effort } : {}),
         permissionMode: this.summary.permissionMode ?? "default",
+        // Pre-approved, so modes that never ask ("don't ask") don't refuse the harness's own tools.
+        allowedTools: ownTools,
         settingSources: ["user", "project", "local"],
         systemPrompt: { type: "preset", preset: "claude_code", append },
-        mcpServers: retro ? { retro: retro.server() } : { harness: harnessServer(sink) },
+        mcpServers: retro ? { retro: retro.server() } : { harness: harnessServer(sink), ...vovka?.servers },
         agentProgressSummaries: true,
         hooks: { PreToolUse: [{ hooks: [noteEffort] }], Stop: [{ hooks: [noteEffort] }] },
         canUseTool: async (toolName, input, { signal, title, decisionReason }) =>
           // The harness's own tools never need the user's approval.
-          ownTools.includes(toolName)
+          isOwn(toolName)
             ? { behavior: "allow", updatedInput: input }
             : this.askPermission(toolName, input, signal, title, decisionReason),
         stderr: (line) => process.stderr.write(`[${this.summary.id.slice(0, 8)}] ${line}`),
@@ -439,11 +472,16 @@ export class Session {
     const request: PermissionRequest = { sessionId: this.summary.id, requestId, toolName, input, title, reason };
     return new Promise<{ behavior: "allow"; updatedInput: Record<string, unknown> } | { behavior: "deny"; message: string }>(
       (resolve) => {
-        const finish = (allow: boolean, message?: string) => {
+        const finish = (allow: boolean, message?: string, answers?: Record<string, string>) => {
           if (!this.permissions.delete(requestId)) return;
           this.emit({ type: "permission.resolved", sessionId: this.summary.id, requestId, allow });
-          this.update({ pendingPermissions: this.permissions.size });
-          resolve(allow ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: message ?? "Denied by the user" });
+          const patch: Partial<SessionSummary> = { pendingPermissions: this.permissions.size };
+          // Nothing left to answer: the turn carries on (or, if it already ended, the chat is idle).
+          if (!this.permissions.size && this.summary.state === "requires_action") patch.state = this.busy ? "running" : "idle";
+          this.update(patch);
+          // AskUserQuestion reads the user's answers from its input.
+          const updatedInput = answers ? { ...input, answers } : input;
+          resolve(allow ? { behavior: "allow", updatedInput } : { behavior: "deny", message: message ?? "Denied by the user" });
         };
         this.permissions.set(requestId, { request, resolve: finish });
         signal.addEventListener("abort", () => finish(false, "Request aborted"), { once: true });
@@ -454,8 +492,8 @@ export class Session {
   }
 
   private onMessage(msg: SDKMessage) {
-    // Partial stream events are not requested; everything else goes into the log for the client.
-    this.record(msg);
+    // Partial stream events are not requested; everything else the client draws goes into the log.
+    if (worthLogging(msg)) this.record(msg);
     if (msg.type === "system") {
       switch (msg.subtype) {
         case "init":
@@ -511,7 +549,11 @@ export class Session {
       const patch: Partial<SessionSummary> = {};
       // The running total for the chat (a resumed session carries on from what it had).
       if (msg.total_cost_usd > 0) patch.costUsd = msg.total_cost_usd;
-      if (this.summary.state === "running") patch.state = "idle";
+      // Claude Code reports session_state_changed only when asked to (CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS),
+      // so the turn ending is what clears "running", and any "requires_action" whose requests were answered.
+      if (this.summary.state === "running" || (this.summary.state === "requires_action" && !this.permissions.size)) {
+        patch.state = "idle";
+      }
       // Claude didn't say what it's waiting on: the turn is simply over. After merged work (a cleanup, say)
       // that means the chat is done and ready for a retro.
       if (this.summary.phase === "working") {
@@ -520,6 +562,8 @@ export class Session {
       }
       this.update(patch);
       if (this.q) void this.refreshContext(this.q);
+      // In the project folder Claude may have switched branches: show what's checked out now.
+      if (this.summary.inProjectFolder) void this.followBranch();
       this.sendNext();
       return;
     }
@@ -544,19 +588,41 @@ export class Session {
       if (block.type !== "tool_result" || !this.prCreates.delete(block.tool_use_id)) continue;
       const text = typeof block.content === "string" ? block.content : JSON.stringify(block.content ?? "");
       const url = prUrlIn(text);
-      if (url && !this.summary.links.some((l) => l.url === url)) {
+      // Not when it's already pinned, on its own or in a stack.
+      if (url && !this.summary.links.some((l) => l.url === url || l.stack?.prs.some((p) => p.url === url))) {
         this.addLink("pr", `PR #${prNumber(url)}`, url);
       }
     }
   }
 
-  addLink(kind: LinkKind, title: string, url: string) {
+  /** Unpin a link; false when no pinned link has that URL. */
+  removeLink(url: string): boolean {
+    const links = this.summary.links.filter((l) => l.url !== url);
+    if (links.length === this.summary.links.length) return false;
+    this.update({ links });
+    return true;
+  }
+
+  addLink(kind: LinkKind, title: string, url: string, extra: { prs?: string[]; icon?: LinkIcon; colour?: LinkColour } = {}) {
     const previous = this.summary.links.find((l) => l.url === url);
     const links = this.summary.links.filter((l) => l.url !== url);
-    links.push({ kind, title, url, at: new Date().toISOString(), pr: previous?.pr });
+    const link: Link = { kind, title, url, at: new Date().toISOString() };
+    if (kind === "pr" && previous?.pr) link.pr = previous.pr;
+    if (kind === "stack") {
+      // What's known of each PR already (from this pin or another), until the next check.
+      const known = (u: string) =>
+        this.summary.links.find((l) => l.url === u)?.pr ?? this.summary.links.flatMap((l) => l.stack?.prs ?? []).find((p) => p.url === u)?.pr;
+      const prs = (extra.prs?.length ? extra.prs : [url]).map((u) => ({ url: u, pr: known(u) }));
+      link.stack = { prs, summary: stackSummary(prs.map((p) => p.pr)) };
+    }
+    if (kind === "other") {
+      if (extra.icon) link.icon = extra.icon;
+      if (extra.colour) link.colour = extra.colour;
+    }
+    links.push(link);
     this.update({ links });
-    this.noticeTicket(`${url} ${title}`, kind === "pr");
   }
+
 
   private inferPhase(msg: Extract<SDKMessage, { type: "assistant" }>) {
     for (const block of msg.message.content) {
@@ -598,6 +664,11 @@ export class Session {
     // Keep running ones plus the last few finished.
     const finished = list.filter((s) => s.status !== "running").slice(-3);
     this.update({ subagents: [...list.filter((s) => s.status === "running"), ...finished] });
+  }
+
+  private async followBranch() {
+    const branch = await currentBranch(this.summary.worktreePath);
+    if (branch && branch !== this.summary.branch) this.update({ branch });
   }
 
   private record(message: unknown) {

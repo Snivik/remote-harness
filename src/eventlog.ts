@@ -21,6 +21,10 @@ export class EventLog {
     }
   }
 
+  static exists(sessionId: string): boolean {
+    return /^[\w-]+$/.test(sessionId) && existsSync(join(paths.events, `${sessionId}.jsonl`));
+  }
+
   append(message: unknown): LoggedMessage {
     const entry: LoggedMessage = { seq: ++this.seq, at: new Date().toISOString(), message };
     appendFileSync(this.file, JSON.stringify(entry) + "\n");
@@ -33,8 +37,18 @@ export class EventLog {
     for (const line of readFileSync(this.file, "utf8").split("\n")) {
       if (!line) continue;
       const entry = JSON.parse(line) as LoggedMessage;
-      if (entry.seq > sinceSeq) out.push(entry);
+      if (entry.seq > sinceSeq && worthLogging(entry.message)) out.push(entry);
     }
     return out.slice(-limit);
   }
+}
+
+/**
+ * Whether a message belongs in the log. Claude Code re-sends its whole list of slash commands and skills
+ * (tens of KB) whenever it changes, and nothing draws it: one chat's log was 25 MB of these, which made its
+ * replay too slow to arrive. Older logs still have them, so replays skip them too.
+ */
+export function worthLogging(message: unknown): boolean {
+  const m = message as { type?: unknown; subtype?: unknown } | null;
+  return !(m?.type === "system" && m.subtype === "commands_changed");
 }

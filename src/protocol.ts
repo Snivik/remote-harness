@@ -20,8 +20,14 @@ export const Phase = z.enum([
 ]);
 export type Phase = z.infer<typeof Phase>;
 
-export const LinkKind = z.enum(["dashboard", "plan", "slack", "doc", "pr", "artifact", "other"]);
+export const LinkKind = z.enum(["dashboard", "plan", "slack", "doc", "pr", "stack", "web", "artifact", "other"]);
 export type LinkKind = z.infer<typeof LinkKind>;
+/** The icons a link of kind `other` can pick (the other kinds have their own). */
+export const LinkIcon = z.enum(["link", "globe", "doc", "plan", "chart", "terminal", "bug", "bolt", "star", "flag", "book", "key"]);
+export type LinkIcon = z.infer<typeof LinkIcon>;
+/** The colours a link of kind `other` can pick (an outline in that colour); without one it's plain. */
+export const LinkColour = z.enum(["grey", "blue", "green", "yellow", "orange", "red", "purple", "pink", "teal"]);
+export type LinkColour = z.infer<typeof LinkColour>;
 
 export type SessionState = "idle" | "running" | "requires_action" | "stopped";
 
@@ -51,6 +57,13 @@ export interface PrStatus {
   checkedAt: string;
 }
 
+/**
+ * A stack of PRs as one state, the first that applies: merged (all of them) · conflicting (one has conflicts) ·
+ * blocked (checks failing or changes requested) · draft (one is a draft) · pending (checks running, or not checked
+ * yet) · ready (every open one is ready to merge) · open · closed (all closed, none merged).
+ */
+export type StackSummary = "merged" | "conflicting" | "blocked" | "draft" | "pending" | "ready" | "open" | "closed";
+
 export interface Link {
   kind: LinkKind;
   title: string;
@@ -58,6 +71,11 @@ export interface Link {
   at: string;
   /** Present on GitHub PR links once the worker has checked them. */
   pr?: PrStatus;
+  /** A stack's PRs, bottom first, each with its status once checked, and the stack's state. */
+  stack?: { summary: StackSummary; prs: { url: string; pr?: PrStatus }[] };
+  /** Kind `other`: the icon and colour Claude picked. */
+  icon?: LinkIcon;
+  colour?: LinkColour;
 }
 
 export interface Subagent {
@@ -71,13 +89,30 @@ export interface Subagent {
   status: "running" | "completed" | "failed" | "stopped";
 }
 
-/** A message waiting for Claude's current turn to end. */
+/**
+ * Who wrote to a chat (or started it) through a machine's MCP, rather than the developer in the app: another
+ * chat (`chat` set; `machine` is the app's name for the machine it runs on), or someone holding one of the
+ * app's keys (no `chat`; `title` is the key's name). `replyId` marks a message from a key that waits for the
+ * chat's `reply`.
+ */
+export const Sender = z.object({
+  chat: z.string().optional(),
+  title: z.string(),
+  machine: z.string().optional(),
+  project: z.string().optional(),
+  replyId: z.string().optional(),
+});
+export type Sender = z.infer<typeof Sender>;
+
 /** A file sent with a message: an image Claude sees, a PDF it reads, a text file inline, anything else saved for it. */
 export const Attachment = z.object({ name: z.string().min(1).max(255), mediaType: z.string(), data: z.string().describe("base64") });
 export type Attachment = z.infer<typeof Attachment>;
 
+/** A message waiting for Claude's current turn to end. */
 export interface QueuedMessage {
   id: string;
+  /** Another chat, or someone with a key, sent it; absent: the developer did. */
+  from?: Sender;
   /** What the person sees. */
   text: string;
   /** Files going with it (names only; the files wait on the machine). */
@@ -179,6 +214,14 @@ export interface SessionSummary {
   context?: ContextUsage;
   /** Messages sent while Claude was busy, in the order they'll go in. */
   queued?: QueuedMessage[];
+  /**
+   * Runs in the project's own folder (`worktreePath` is the repo) instead of a worktree on a new branch: for
+   * investigations, updating main, tidying the machine. `branch` is whatever is checked out there. Closing it
+   * never removes the folder or a branch.
+   */
+  inProjectFolder?: boolean;
+  /** Another chat, or someone with a key, started this one (with `start_chat`). */
+  startedBy?: Sender;
   /** A retro: a chat that reviews the finished chat `of` (titled `title`). It has no worktree of its own. */
   retro?: { of: string; title: string };
   /** What the chat has cost so far at API prices, by Claude Code's estimate. */
@@ -223,9 +266,10 @@ export type ClientUpdate =
   | { id: string; at: string; kind: "preferences"; text: string; addressed: string[] }
   /**
    * A project's memory, rewritten. `remote` is the app's id for the machine it belongs to (a retro can change any
-   * machine's); absent means this machine. Claude's `remember` comes back this way too.
+   * machine's); absent means this machine. Claude's `remember` comes back this way too, with `share`: the line it
+   * added, for the app to add to the same project's memory on its other machines too.
    */
-  | { id: string; at: string; kind: "memory"; remote?: string; project: string; text: string };
+  | { id: string; at: string; kind: "memory"; remote?: string; project: string; text: string; share?: string };
 
 /**
  * A project's memory as the app keeps it: the app is where memory lives (machines can come and go), one per
@@ -261,10 +305,35 @@ export interface WorkerInfo {
   models?: ModelOption[];
   /** Retro notes and preference changes waiting for the app to take them. */
   updates?: ClientUpdate[];
+  /** Where this machine's MCP listens on the tailnet (for other machines' chats and keys); absent while it isn't. */
+  peer?: PeerAddress;
 }
+
+/** Where a worker's MCP listens: its tailnet addresses and the port (the path is /mcp). */
+export const PeerAddress = z.object({ port: z.number().int(), addresses: z.array(z.string()) });
+export type PeerAddress = z.infer<typeof PeerAddress>;
+
+/**
+ * One of the developer's machines, as the app knows it: its app id and name, where its MCP listens (when known),
+ * and the name its MCP server goes by in chats (`mcp`; default `vovka-<name>`).
+ */
+export const Peer = z.object({ id: z.string(), name: z.string(), address: PeerAddress.optional(), mcp: z.string().optional() });
+export type Peer = z.infer<typeof Peer>;
 
 export const PermissionMode = z.enum(["default", "acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions"]);
 export type PermissionMode = z.infer<typeof PermissionMode>;
+
+/**
+ * What a key may do through a machine's MCP. see: list chats; ask: write to a chat and get its reply; read: a
+ * chat's recent transcript; start: new chats; change: rename, reconfigure, stop a turn; close: close chats;
+ * any_mode: any permission mode for chats it starts or changes (else only default, acceptEdits and plan).
+ */
+export const Capability = z.enum(["see", "ask", "read", "start", "change", "close", "any_mode"]);
+export type Capability = z.infer<typeof Capability>;
+
+/** A key the app issued: its name, the SHA-256 of the key (hex) and what it may do. */
+export const AccessKey = z.object({ id: z.string(), name: z.string().min(1), hash: z.string().length(64), caps: z.array(Capability) });
+export type AccessKey = z.infer<typeof AccessKey>;
 
 // ---------------------------------------------------------------- client → worker commands
 
@@ -287,15 +356,26 @@ export const Command = z.discriminatedUnion("type", [
   /** Finish the login with the code the sign-in page shows. */
   z.object({ type: z.literal("claude.login.finish"), code: z.string().min(1) }),
   z.object({ type: z.literal("projects.list") }),
+  /** This machine: its name, platform, projects and Claude login (what other machines' chats see). Answers `{ worker }`. */
+  z.object({ type: z.literal("worker.info") }),
   z.object({
     type: z.literal("session.create"),
     project: z.string(),
-    prompt: z.string().min(1),
+    /** The first message; may be empty when files go with it. */
+    prompt: z.string(),
     branch: z.string().optional(),
     base: z.string().optional(),
+    /** Run in the project's own folder, on whatever is checked out, instead of a new worktree and branch. */
+    inProjectFolder: z.boolean().optional(),
     model: z.string().optional(),
+    effort: EffortLevel.optional(),
     permissionMode: PermissionMode.optional(),
+    attachments: z.array(Attachment).max(20).optional(),
+    /** Another chat, or a key, is starting it (`start_chat`). */
+    from: Sender.optional(),
   }),
+  /** The slash commands Claude Code offers in a project, before any session there (for a new chat's / menu). */
+  z.object({ type: z.literal("project.commands"), project: z.string() }),
   /**
    * Send a message. While Claude is busy it waits in the session's queue for the turn to end; `now` stops the
    * turn instead and sends it straight away. Answers `{ queued: id }` when it was queued.
@@ -307,6 +387,26 @@ export const Command = z.discriminatedUnion("type", [
     now: z.boolean().optional(),
     /** Files with the message; the text may be empty then. */
     attachments: z.array(Attachment).max(20).optional(),
+    /** Another chat, or a key, wrote it (`send_message`), not the developer. */
+    from: Sender.optional(),
+  }),
+  /**
+   * The chat's last `last` exchanges as plain text: the person's and other chats' messages, Claude's replies,
+   * and the tools it used, briefly. For other chats to read (`read_chat`). Answers `{ text }`.
+   */
+  z.object({ type: z.literal("session.read"), sessionId: z.string(), last: z.number().int().min(1).max(50).optional() }),
+  /**
+   * Who may use this machine's MCP, and the other machines its chats reach through theirs. `machineKey` is what
+   * the developer's own chats use (every capability, and it may say which chat is calling); `keys` are the ones
+   * the app issued, hashed. `self` is the app's id and name for this machine. Sent when the app connects and
+   * whenever a key or a machine's address changes; kept on disk, so it all works while the app is closed.
+   */
+  z.object({
+    type: z.literal("access.sync"),
+    machineKey: z.string().min(32),
+    self: z.object({ id: z.string(), name: z.string() }),
+    peers: z.array(Peer),
+    keys: z.array(AccessKey),
   }),
   /** Stop the current turn and send this queued message next. */
   z.object({ type: z.literal("session.sendNow"), sessionId: z.string(), messageId: z.string() }),
@@ -326,6 +426,10 @@ export const Command = z.discriminatedUnion("type", [
     memories: z.array(ProjectMemoryEntry).optional(),
     /** The app's id for this machine, so the retro knows which entries are its own. */
     remote: z.string().optional(),
+    /** What the retro runs with (the app's settings); absent: the finished chat's model, its default effort, Ask first. */
+    model: z.string().optional(),
+    effort: EffortLevel.optional(),
+    permissionMode: PermissionMode.optional(),
   }),
   /** The app has these updates; the machine can forget them. */
   z.object({ type: z.literal("updates.ack"), ids: z.array(z.string()) }),
@@ -353,6 +457,8 @@ export const Command = z.discriminatedUnion("type", [
     effort: z.union([EffortLevel, z.literal("")]).optional(),
   }),
   z.object({ type: z.literal("session.rename"), sessionId: z.string(), title: z.string().min(1).max(200) }),
+  /** Unpin a link from the session (the chip in its row and header). */
+  z.object({ type: z.literal("session.unlink"), sessionId: z.string(), url: z.string() }),
   /** The slash commands Claude Code offers in this session (its own, then skills). Answers `{ commands }`. */
   z.object({ type: z.literal("session.commands"), sessionId: z.string() }),
   /** The machine's Claude plan usage, with this session's cost when `sessionId` is given. Answers `{ usage }`. */
@@ -367,6 +473,8 @@ export const Command = z.discriminatedUnion("type", [
     requestId: z.string(),
     allow: z.boolean(),
     message: z.string().optional(),
+    /** For AskUserQuestion: question text → the chosen label(s), comma-separated, or what the user typed. */
+    answers: z.record(z.string(), z.string()).optional(),
   }),
 ]);
 export type Command = z.infer<typeof Command>;

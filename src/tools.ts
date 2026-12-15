@@ -1,22 +1,40 @@
 // The in-process MCP server every session gets. Claude uses it to tell the sidebar what it's doing.
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
-import { LinkKind, Phase, type Ticket } from "@harness/protocol";
+import { LinkColour, LinkIcon, LinkKind, Phase, type Ticket } from "@harness/protocol";
+
+/** What Claude pins: see `post_link`. */
+export interface NewLink {
+  kind: LinkKind;
+  title: string;
+  url: string;
+  prs?: string[];
+  icon?: LinkIcon;
+  colour?: LinkColour;
+}
 
 export interface ReportSink {
   status(phase: Phase, statusLine: string): void;
   ticket(ticket: Ticket): void;
-  link(kind: LinkKind, title: string, url: string): void;
-  remember(note: string): void;
+  link(link: NewLink): void;
+  /** Unpin the link with this URL; false when there's none. */
+  unlink(url: string): boolean;
+  /** What's pinned now. */
+  links(): { title: string; url: string }[];
+  remember(note: string, everywhere: boolean): void;
   rewriteMemory(memory: string): void;
+  /** Answer a message from a key (`reply-id`); an error when there's no such message to this chat. */
+  reply(id: string, message: string): string | undefined;
 }
 
 export const HARNESS_TOOL_NAMES = [
   "mcp__harness__report_status",
   "mcp__harness__report_ticket",
   "mcp__harness__post_link",
+  "mcp__harness__unpin_link",
   "mcp__harness__remember",
   "mcp__harness__rewrite_project_memory",
+  "mcp__harness__reply",
 ];
 
 const ok = (text: string) => ({ content: [{ type: "text" as const, text }] });
@@ -58,24 +76,44 @@ export function harnessServer(sink: ReportSink) {
       ),
       tool(
         "post_link",
-        "Pin a link in the user's sidebar for this session: a running dashboard or preview, a plan, a Slack thread, a doc, a PR, a claude.ai artifact. Post each useful link once; re-posting the same URL updates its title.",
+        "Pin a link in the user's sidebar for this session. Pick the kind: pr (one GitHub PR: shown in its state's colour, kept up to date), stack (stacked PRs as one pin: list them all in `prs`, bottom first; shown with the stack's state: conflicting, ready to merge, draft, all merged…), slack (a thread), doc, plan, dashboard (a running dashboard or preview), artifact (claude.ai), web (any other web page), other (anything else: pick an `icon` and optionally a `colour`). Pin a stack instead of its PRs one by one, and unpin PR pins it replaces. Post each useful link once; re-posting the same URL updates it.",
         {
           kind: LinkKind,
           title: z.string().max(80),
           url: z.string().url(),
+          prs: z.array(z.string().url()).optional().describe("kind stack: the URL of every PR in the stack, bottom first"),
+          icon: LinkIcon.optional().describe("kind other: the icon"),
+          colour: LinkColour.optional().describe("kind other: an outline colour (none: plain)"),
         },
-        async ({ kind, title, url }) => {
-          sink.link(kind, title, url);
+        async (link) => {
+          if (link.kind === "stack" && !link.prs?.length && !/\/pull\/\d+/.test(link.url)) {
+            return { ...ok("A stack needs `prs`: the URL of each PR in it, bottom first."), isError: true };
+          }
+          sink.link(link);
           return ok("link pinned");
         },
       ),
       tool(
+        "unpin_link",
+        "Remove a link you pinned earlier from the user's sidebar, by its URL: a PR that was closed or folded into another, a preview that's gone, a superseded doc or plan. Keep pins to what's still worth opening.",
+        { url: z.string().describe("The pinned link's URL, exactly as pinned") },
+        async ({ url }) => {
+          if (sink.unlink(url)) return ok("link unpinned");
+          const pinned = sink.links();
+          const list = pinned.length ? pinned.map((l) => `- ${l.title}: ${l.url}`).join("\n") : "(nothing is pinned)";
+          return { ...ok(`No pinned link has that URL. Pinned now:\n${list}`), isError: true };
+        },
+      ),
+      tool(
         "remember",
-        "Save one durable fact about this project for every future session here: tools and commands to use, how auth works, test/build commands, conventions, gotchas and their fixes. Not task progress.",
-        { note: z.string().min(3).max(500).describe("One specific fact, e.g. 'Use gh for GitHub (PRs, checks); git push over SSH fails on this machine'") },
-        async ({ note }) => {
-          sink.remember(note);
-          return ok("saved to the project memory");
+        "Save one durable fact about this project for every future session, on every machine the developer works on this project from: tools and commands to use, how auth works, test/build commands, conventions, gotchas and their fixes. Not task progress. Set everywhere: false for a fact true only on this machine (a local path, what's installed or signed in here).",
+        {
+          note: z.string().min(3).max(500).describe("One specific fact, e.g. 'Use gh for GitHub (PRs, checks); raw git push needs the SSH remote'"),
+          everywhere: z.boolean().optional().describe("Default true: the fact goes to this project's memory on the developer's other machines too. false: only this machine."),
+        },
+        async ({ note, everywhere }) => {
+          sink.remember(note, everywhere ?? true);
+          return ok(everywhere === false ? "saved to this machine's project memory" : "saved to the project memory, on every machine with this project");
         },
       ),
       tool(
@@ -87,15 +125,30 @@ export function harnessServer(sink: ReportSink) {
           return ok("project memory replaced (the previous version is kept)");
         },
       ),
+      tool(
+        "reply",
+        "Answer a message from someone the developer gave a key to (it arrived as <message from=… reply-id=…>). They see only this answer, nothing else of this chat, so make it complete; you may answer the same message more than once (say, once now and again when the work is done).",
+        { id: z.string().describe("The message's reply-id"), message: z.string().min(1) },
+        async ({ id, message }) => {
+          const error = sink.reply(id, message);
+          return error ? { ...ok(error), isError: true } : ok("answer sent");
+        },
+      ),
     ],
   });
 }
+
+/** Added for a chat that runs in the project's own folder rather than a worktree of its own. */
+export const PROJECT_FOLDER_INSTRUCTIONS = `
+## This chat runs in the project's own folder
+It isn't a worktree of its own: no branch was made for it, and closing the chat leaves the folder and its branches as they are. Other Vovka chats work in worktrees that share this repository's \`.git\`; \`~/.agent-harness/sessions.json\` lists them all (\`worktreePath\`, \`branch\`). Never remove, reset or prune those worktrees or delete their branches, and don't run \`git gc --prune=now\` while they're open. If you switch branches here, say so, and don't leave uncommitted changes behind.`.trim();
 
 export const HARNESS_INSTRUCTIONS = `
 # Vovka
 This session runs inside Vovka, a harness for agentic development. The user watches a dashboard instead of reading every message, so keep it current with the \`harness\` MCP tools:
 - \`report_status\` on every phase change (planning, writing_code, waiting_ci, babysitting_review, blocked, idle, needs_cleanup, done) with a short present-tense status line. Use \`blocked\` whenever you need the user's input or a decision, and \`done\` once the work is finished (merged, cleaned up) and nothing is left to do.
 - \`report_ticket\` as soon as you know the issue-tracker ticket (e.g. Linear) you're working on, and again whenever you move it to another state.
-- \`post_link\` for anything the user may want to open: a PR you opened, a running dashboard or preview URL, a plan or doc, a Slack thread, a claude.ai artifact.
+- \`post_link\` for anything the user may want to open: a PR you opened (stacked PRs as one \`stack\` pin), a running dashboard or preview URL, a plan or doc, a Slack thread, a claude.ai artifact.
+- \`unpin_link\` when a pinned link stops being useful (a PR closed or replaced by another, a stopped preview, a superseded doc), so the pins show only what's current.
 These calls are cheap; prefer reporting too often over too rarely. You work in your own git worktree on your own branch.
 `.trim();

@@ -50,18 +50,18 @@ export function legacyProjectMemory(project: string): string {
 }
 
 /** Replace a project's memory here, and tell the app (which keeps it). */
-export function setProjectMemory(project: string, text: string) {
+export function setProjectMemory(project: string, text: string, share?: string) {
   const next = text.trim() ? `${text.trim()}\n` : "";
   projects.set(project, next);
-  pushUpdate({ kind: "memory", project, text: next });
+  pushUpdate({ kind: "memory", project, text: next, ...(share ? { share } : {}) });
   onChange();
 }
 
-/** Add one fact to a project's memory, dated. */
-export function remember(project: string, note: string) {
+/** Add one fact to a project's memory, dated; `everywhere`, the app adds it on its other machines with this project too. */
+export function remember(project: string, note: string, everywhere = true) {
   const line = `- ${note.trim().replace(/\n+/g, " ")} (${new Date().toISOString().slice(0, 10)})`;
   const before = projectMemory(project).trimEnd();
-  setProjectMemory(project, `${before ? `${before}\n` : ""}${line}`);
+  setProjectMemory(project, `${before ? `${before}\n` : ""}${line}`, everywhere ? line : undefined);
 }
 
 // ---------------------------------------------------------------- the prompt
@@ -73,7 +73,7 @@ export function memoryPrompt(project: string): string {
   const parts = [
     `## How Vovka remembers
 Every session runs in a fresh worktree, so nothing you learn here carries over unless you save it:
-- \`remember\`: save a durable fact about the "${project}" project for future sessions the moment you learn it: which tools and commands to use (e.g. \`gh\` rather than raw git for GitHub), how auth works (gcloud, registries, cloud consoles), test and build commands, conventions, gotchas and their fixes. One fact per call, specific and short. Don't save task progress or anything only this task needs.
+- \`remember\`: save a durable fact about the "${project}" project for future sessions the moment you learn it: which tools and commands to use (e.g. \`gh\` rather than raw git for GitHub), how auth works (gcloud, registries, cloud consoles), test and build commands, conventions, gotchas and their fixes. One fact per call, specific and short. Don't save task progress or anything only this task needs. A fact reaches this project on every machine the developer uses; pass \`everywhere: false\` for one that holds only on this machine (its paths, what's installed or signed in here).
 Follow the instructions and memory below; where the repository's own CLAUDE.md disagrees, the repository wins for code and the developer's preferences win for how to work.`,
   ];
   if (developer) parts.push(`## The developer's preferences\n${developer}`);

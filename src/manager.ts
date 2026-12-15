@@ -1,8 +1,8 @@
-import type { Command, ModelOption, PermissionRequest, ProjectInfo, SessionSummary, WorkerEvent, WorkerInfo } from "@harness/protocol";
+import type { Command, Link, ModelOption, PrStatus, PermissionRequest, ProjectInfo, SessionSummary, WorkerEvent, WorkerInfo } from "@harness/protocol";
 import { hostname } from "node:os";
 import { addProject, paths, readJson, saveConfig, writeJson, type WorkerConfig } from "./config";
-import { assertRepo, createWorktree, defaultBranch, removeWorktree, slugify } from "./git";
-import { fetchPr } from "./github";
+import { assertRepo, createWorktree, currentBranch, defaultBranch, removeWorktree, slugify } from "./git";
+import { fetchPr, stackSummary } from "./github";
 import { claudeStatus, loginFinish, loginStart, WORKER_VERSION } from "./machine";
 import { findRepos, isRepo, listFolder } from "./scan";
 import { legacyProjectMemory, memoryPrompt, projectMemory, remember, setProjectMemory, syncMemory, usePreferences, watchMemory } from "./memory";
@@ -10,8 +10,12 @@ import { ackUpdates, loadBrief, loadContext, makeRetroDir, pushUpdate, removeRet
 import * as service from "./service";
 import { basename, resolve } from "node:path";
 import type { ClaudeStatus } from "@harness/protocol";
-import { listModels, machineUsage, Session } from "./session";
+import { listModels, machineUsage, projectCommands, Session } from "./session";
 import { noteRateLimit, toUsage, usageFromEvents, type RateLimits } from "./usage";
+import { chatServers, selfName, startAccessServer, syncAccess } from "./access";
+import { mcpRespond, Replies } from "./mcp";
+import { digest } from "./digest";
+import { EventLog } from "./eventlog";
 
 type Listener = (event: WorkerEvent) => void;
 
@@ -55,7 +59,25 @@ export class Manager {
       service: service.underService(),
       models: this.models,
       updates: updates(),
+      ...(this.peers?.address() ? { peer: this.peers.address() } : {}),
     };
+  }
+
+  private peers?: ReturnType<typeof startAccessServer>;
+  /** Messages from keys waiting for their chat's `reply`. */
+  private replies = new Replies();
+
+  /** Serve this machine's MCP: on loopback for its own chats, on its tailnet addresses for the rest. */
+  listenForPeers() {
+    this.peers = startAccessServer(
+      (req, caller) =>
+        mcpRespond(req, caller, {
+          handle: (command) => this.handle(command),
+          machineName: () => selfName(this.cfg.name),
+          replies: this.replies,
+        }),
+      () => this.infoChanged(),
+    );
   }
 
   /** Called when what `info()` returns changes (projects, Claude login), so connected clients get a fresh hello. */
@@ -74,7 +96,9 @@ export class Manager {
   private emit = (event: WorkerEvent) => {
     for (const l of this.listeners) l(event);
     // A PR link we haven't checked yet: check it now rather than waiting for the next poll.
-    if (event.type === "session.upsert" && event.session.links.some((l) => l.kind === "pr" && !l.pr && !this.prMisses.has(l.url))) {
+    const unchecked = (l: Link) =>
+      (l.kind === "pr" && !l.pr && !this.prMisses.has(l.url)) || !!l.stack?.prs.some((p) => !p.pr && !this.prMisses.has(p.url));
+    if (event.type === "session.upsert" && event.session.links.some(unchecked)) {
       const session = this.sessions.get(event.session.id);
       if (session) void this.refreshPrs([session]);
     }
@@ -89,32 +113,48 @@ export class Manager {
 
   private async refreshPrs(sessions: Session[]) {
     for (const session of sessions) {
-      const prLinks = session.summary.links.filter((l) => l.kind === "pr" && !this.prInFlight.has(l.url));
+      // Every PR pinned, on its own or in a stack, with what's known of it.
+      const known = new Map<string, PrStatus | undefined>();
+      for (const l of session.summary.links) {
+        if (l.kind === "pr") known.set(l.url, known.get(l.url) ?? l.pr);
+        for (const p of l.stack?.prs ?? []) known.set(p.url, known.get(p.url) ?? p.pr);
+      }
       // Merged and closed PRs don't change; skip them after the first check.
-      const due = prLinks.filter((l) => !l.pr || (l.pr.state !== "merged" && l.pr.state !== "closed"));
+      const due = [...known].filter(([url, pr]) => !this.prInFlight.has(url) && (!pr || (pr.state !== "merged" && pr.state !== "closed"))).map(([url]) => url);
       if (!due.length) continue;
-      due.forEach((l) => this.prInFlight.add(l.url));
-      const results = await Promise.all(due.map(async (l) => [l.url, await fetchPr(l.url)] as const));
-      due.forEach((l) => this.prInFlight.delete(l.url));
+      due.forEach((url) => this.prInFlight.add(url));
+      const results = await Promise.all(due.map(async (url) => [url, await fetchPr(url)] as const));
+      due.forEach((url) => this.prInFlight.delete(url));
 
-      const fresh = new Map(results);
+      const fresh = new Map<string, PrStatus>();
+      for (const [url, pr] of results) {
+        if (pr) {
+          fresh.set(url, pr);
+          this.prMisses.delete(url);
+        } else this.prMisses.add(url);
+      }
+      if (!fresh.size) continue;
+      const same = (a?: PrStatus, b?: PrStatus) => JSON.stringify({ ...a, checkedAt: "" }) === JSON.stringify({ ...b, checkedAt: "" });
       let changed = false;
-      const links = session.summary.links.map((l) => {
-        if (!fresh.has(l.url)) return l;
-        const pr = fresh.get(l.url);
-        if (!pr) {
-          this.prMisses.add(l.url);
-          return l;
+      const links = session.summary.links.map((l): Link => {
+        if (l.kind === "pr" && fresh.has(l.url)) {
+          const pr = fresh.get(l.url)!;
+          if (!same(l.pr, pr)) changed = true;
+          return { ...l, pr, title: l.title || `PR #${pr.number}` };
         }
-        this.prMisses.delete(l.url);
-        if (JSON.stringify({ ...l.pr, checkedAt: "" }) !== JSON.stringify({ ...pr, checkedAt: "" })) changed = true;
-        return { ...l, pr, title: l.title || `PR #${pr.number}` };
+        if (l.stack) {
+          const prs = l.stack.prs.map((p) => (fresh.has(p.url) ? { url: p.url, pr: fresh.get(p.url) } : p));
+          if (prs.some((p, i) => !same(p.pr, l.stack!.prs[i]!.pr))) changed = true;
+          return { ...l, stack: { prs, summary: stackSummary(prs.map((p) => p.pr)) } };
+        }
+        return l;
       });
       if (!changed) continue;
       const patch: Partial<SessionSummary> = { links };
       // Every PR merged and Claude isn't working: the session is done and its worktree can go.
-      const prs = links.filter((l) => l.pr).map((l) => l.pr!);
-      if (prs.length && prs.every((p) => p.state === "merged") && session.summary.state !== "running" && session.summary.phase !== "done") {
+      const prs = links.flatMap((l) => (l.pr ? [l.pr] : (l.stack?.prs ?? []).flatMap((p) => (p.pr ? [p.pr] : []))));
+      const all = links.flatMap((l) => (l.kind === "pr" ? [l.url] : (l.stack?.prs ?? []).map((p) => p.url)));
+      if (prs.length && prs.length === all.length && prs.every((p) => p.state === "merged") && session.summary.state !== "running" && session.summary.phase !== "done") {
         patch.phase = "needs_cleanup";
         patch.phaseSource = "inferred";
       }
@@ -133,8 +173,10 @@ export class Manager {
       models: this.setModels,
       rateLimit: (info) => noteRateLimit(this.rateLimits, info),
       memoryPrompt: () => memoryPrompt(project),
-      remember: (note) => remember(project, note),
+      remember: (note, everywhere) => remember(project, note, everywhere),
       rewriteMemory: (memory) => setProjectMemory(project, memory),
+      mcp: chatServers,
+      reply: (chat, id, message) => this.replies.answer(chat, id, message),
       retro: summary.retro && {
         brief: () => loadBrief(summary.id),
         server: () =>
@@ -228,6 +270,17 @@ export class Manager {
     switch (command.type) {
       case "projects.list":
         return { projects: this.cfg.projects };
+      case "worker.info": {
+        const { updates: _, ...worker } = this.info();
+        return { worker: { ...worker, name: selfName(worker.name) } };
+      }
+      case "access.sync":
+        syncAccess({ machineKey: command.machineKey, self: command.self, peers: command.peers, keys: command.keys });
+        return {};
+      case "session.read": {
+        const s = this.session(command.sessionId);
+        return { text: digest(s.log.since(0), command.last ?? 5) };
+      }
       case "projects.add": {
         const repoPath = resolve(command.repoPath.replace(/^~(?=$|\/)/, process.env.HOME ?? "~"));
         // Sessions branch off into worktrees, so a project must be a repository's top level, not a folder inside one.
@@ -261,10 +314,16 @@ export class Manager {
         return { sessions, permissions };
       }
       case "session.create":
+        if (!command.prompt.trim() && !command.attachments?.length) throw new Error("Write what Claude should do, or attach something");
         return { session: await this.create(command) };
+      case "project.commands": {
+        const project = this.project(command.project);
+        if (!project) throw new Error(`unknown project ${command.project}`);
+        return { commands: await projectCommands(project.repoPath) };
+      }
       case "session.send":
         if (!command.text.trim() && !command.attachments?.length) throw new Error("Nothing to send");
-        return { queued: await this.session(command.sessionId).send(command.text, command.now ?? false, undefined, command.attachments) };
+        return { queued: await this.session(command.sessionId).send(command.text, command.now ?? false, undefined, command.attachments, command.from) };
       case "session.retro":
         return { session: await this.retro(command) };
       case "updates.ack":
@@ -289,6 +348,9 @@ export class Manager {
       case "session.rename":
         this.session(command.sessionId).update({ title: command.title.trim() });
         return {};
+      case "session.unlink":
+        this.session(command.sessionId).removeLink(command.url);
+        return {};
       case "session.commands":
         return { commands: await this.session(command.sessionId).commandList() };
       case "usage.get":
@@ -299,10 +361,14 @@ export class Manager {
       case "session.stop":
         this.session(command.sessionId).stop();
         return {};
-      case "session.replay":
-        return { sessionId: command.sessionId, entries: this.session(command.sessionId).log.since(command.sinceSeq) };
+      case "session.replay": {
+        // A chat closed by another chat: its log stays on disk, so the app can still keep a copy in its archive.
+        const log = this.sessions.get(command.sessionId)?.log ?? (EventLog.exists(command.sessionId) ? new EventLog(command.sessionId) : undefined);
+        if (!log) throw new Error(`unknown session ${command.sessionId}`);
+        return { sessionId: command.sessionId, entries: log.since(command.sinceSeq) };
+      }
       case "permission.respond":
-        this.session(command.sessionId).respond(command.requestId, command.allow, command.message);
+        this.session(command.sessionId).respond(command.requestId, command.allow, command.message, command.answers);
         return {};
       case "session.cleanup":
         await this.cleanup(command.sessionId, command.deleteBranch ?? false);
@@ -314,9 +380,11 @@ export class Manager {
     const s = this.session(sessionId);
     s.stop();
     const project = this.project(s.summary.project);
-    // A retro has a scratch folder rather than a worktree.
+    // A retro has a scratch folder rather than a worktree; a chat in the project folder leaves it as it is.
     if (s.summary.retro) removeRetroDir(sessionId);
-    else if (project) await removeWorktree(project, s.summary.worktreePath, s.summary.branch, deleteBranch);
+    else if (s.summary.inProjectFolder) {
+      // Nothing on disk is the chat's own.
+    } else if (project) await removeWorktree(project, s.summary.worktreePath, s.summary.branch, deleteBranch);
     this.sessions.delete(sessionId);
     this.emit({ type: "session.removed", sessionId });
     this.scheduleSave();
@@ -348,8 +416,9 @@ export class Manager {
       createdAt: now,
       updatedAt: now,
       lastSeq: 0,
-      permissionMode: "default",
-      model: finished.model,
+      permissionMode: cmd.permissionMode ?? "default",
+      model: cmd.model || finished.model,
+      ...(cmd.effort ? { effort: cmd.effort } : {}),
       retro: { of: finished.id, title: finished.title },
     };
     const session = this.makeSession(summary);
@@ -362,14 +431,24 @@ export class Manager {
   private async create(cmd: Extract<Command, { type: "session.create" }>): Promise<SessionSummary> {
     const project = this.project(cmd.project);
     if (!project) throw new Error(`unknown project ${cmd.project}`);
-    const branch = cmd.branch?.trim() || `harness/${slugify(cmd.prompt.trim().split("\n")[0]!, 32)}-${crypto.randomUUID().slice(0, 4)}`;
-    const { dir: worktreePath, note } = await createWorktree(project, branch, cmd.base);
+    // Named for the first line, or for the first file when the message is only files.
+    const firstLine = cmd.prompt.trim().split("\n")[0] || cmd.attachments?.[0]?.name || "new chat";
+    let branch: string;
+    let worktreePath: string;
+    let note: string | undefined;
+    if (cmd.inProjectFolder) {
+      worktreePath = project.repoPath;
+      branch = await currentBranch(worktreePath);
+    } else {
+      branch = cmd.branch?.trim() || `harness/${slugify(firstLine, 32)}-${crypto.randomUUID().slice(0, 4)}`;
+      ({ dir: worktreePath, note } = await createWorktree(project, branch, cmd.base));
+    }
     const now = new Date().toISOString();
     const summary: SessionSummary = {
       id: crypto.randomUUID(),
       workerId: this.cfg.workerId,
       project: project.name,
-      title: cmd.prompt.split("\n")[0]!.slice(0, 80),
+      title: firstLine.slice(0, 80),
       branch,
       worktreePath,
       state: "idle",
@@ -385,15 +464,19 @@ export class Manager {
       statusLine: note,
       permissionMode: cmd.permissionMode ?? project.permissionMode,
       model: cmd.model,
+      ...(cmd.inProjectFolder ? { inProjectFolder: true } : {}),
+      ...(cmd.effort ? { effort: cmd.effort } : {}),
+      ...(cmd.from ? { startedBy: cmd.from } : {}),
     };
     const session = this.makeSession(summary);
     this.sessions.set(summary.id, session);
-    await session.send(cmd.prompt);
+    await session.send(cmd.prompt, false, undefined, cmd.attachments ?? [], cmd.from);
     return session.summary;
   }
 
   shutdown() {
     clearInterval(this.prPoll);
+    this.peers?.stop();
     for (const s of this.sessions.values()) if (s.running) s.stop();
     writeJson(paths.sessions, [...this.sessions.values()].map((s) => s.summary));
   }

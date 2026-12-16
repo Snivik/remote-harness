@@ -275,7 +275,7 @@ export class Manager {
         return { worker: { ...worker, name: selfName(worker.name) } };
       }
       case "access.sync":
-        syncAccess({ machineKey: command.machineKey, self: command.self, peers: command.peers, keys: command.keys });
+        syncAccess({ machineKey: command.machineKey, self: command.self, peers: command.peers, keys: command.keys, ...(command.spawnDefaults ? { spawnDefaults: command.spawnDefaults } : {}) });
         return {};
       case "session.read": {
         const s = this.session(command.sessionId);
@@ -467,6 +467,7 @@ export class Manager {
       ...(cmd.inProjectFolder ? { inProjectFolder: true } : {}),
       ...(cmd.effort ? { effort: cmd.effort } : {}),
       ...(cmd.from ? { startedBy: cmd.from } : {}),
+      ...(cmd.grantedTo?.length ? { grantedTo: cmd.grantedTo } : {}),
     };
     const session = this.makeSession(summary);
     this.sessions.set(summary.id, session);

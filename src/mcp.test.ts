@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -12,6 +12,10 @@ const { mcpRespond, Replies } = await import("./mcp");
 
 const machineKey = "m".repeat(64);
 const guestKey = "g".repeat(64);
+const robinKey = "j".repeat(64);
+// Robin's folder: one project inside it, one repository that isn't a project yet.
+const acme = mkdtempSync(join(tmpdir(), "acme-"));
+for (const r of ["web", "spare"]) mkdirSync(join(acme, r, ".git"), { recursive: true });
 syncAccess({
   machineKey,
   self: { id: "mac", name: "Sam's Mac" },
@@ -19,7 +23,11 @@ syncAccess({
     { id: "mac", name: "Sam's Mac", address: { port: 47217, addresses: ["100.100.1.1"] } },
     { id: "box", name: "linux box", address: { port: 47217, addresses: ["100.100.2.2", "fd7a:115c:a1e0::2"] }, mcp: "my claude__linux!" },
   ],
-  keys: [{ id: "kim", name: "Kim", hash: hashKey(guestKey), caps: ["see", "ask"] }],
+  keys: [
+    { id: "kim", name: "Kim", hash: hashKey(guestKey), caps: ["see", "ask"] },
+    { id: "robin", name: "Robin", hash: hashKey(robinKey), caps: ["see", "ask", "read", "change", "close", "manage"], chats: ["5eed0000-manager"], folders: [acme] },
+  ],
+  spawnDefaults: { permissionMode: "auto", effort: "high" },
 });
 
 const chat = {
@@ -34,6 +42,13 @@ const chat = {
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
 } as SessionSummary;
+const manager = { ...chat, id: "5eed0000-manager", title: "Robin manager", project: "web", links: [] } as SessionSummary;
+const sessions: SessionSummary[] = [chat, manager];
+const projects = [
+  { name: "app", repoPath: "/elsewhere/app", base: "main", permissionMode: "default" },
+  { name: "web", repoPath: join(acme, "web"), base: "main", permissionMode: "default" },
+];
+const created: Extract<Command, { type: "session.create" }>[] = [];
 const sent: Extract<Command, { type: "session.send" }>[] = [];
 const replies = new Replies();
 const handle = accessHandler((req, caller) =>
@@ -41,7 +56,20 @@ const handle = accessHandler((req, caller) =>
     machineName: () => "Sam's Mac",
     replies,
     handle: async (c) => {
-      if (c.type === "sessions.list") return { sessions: [chat] };
+      if (c.type === "sessions.list") return { sessions };
+      if (c.type === "projects.list") return { projects };
+      if (c.type === "repos.find") return { repos: [join(acme, "web"), join(acme, "spare")] };
+      if (c.type === "projects.add") {
+        const project = { name: c.name, repoPath: c.repoPath, base: "main", permissionMode: "default" };
+        projects.push(project);
+        return { project };
+      }
+      if (c.type === "session.create") {
+        created.push(c);
+        const s = { ...chat, id: `new-${created.length}-0000-0000`, title: c.prompt, project: c.project, grantedTo: c.grantedTo, links: [] } as SessionSummary;
+        sessions.push(s);
+        return { session: s };
+      }
       if (c.type === "worker.info") return { worker: { name: "mac", platform: "darwin-arm64", projects: [{ name: "app", base: "main" }] } };
       if (c.type === "session.send") {
         sent.push(c);
@@ -130,4 +158,66 @@ test("the developer's chats get every tool and say who they are", async () => {
   const r = await peer.callTool({ name: "send_message", arguments: { chat: chat.id, message: "done" } });
   expect(text(r)).toContain("Delivered");
   expect(sent.at(-1)!.from).toEqual({ chat: "other-chat", title: "Builder", machine: "linux box" });
+});
+
+test("a key limited to some chats sees only those, and the ones started for it", async () => {
+  const robin = await connect({ authorization: `Bearer ${robinKey}` });
+  const names = (await robin.listTools()).tools.map((t) => t.name).sort();
+  expect(names).toEqual(["add_project", "close_chat", "describe_chat", "get_reply", "interrupt_chat", "list_chats", "read_chat", "send_message", "start_chat", "update_chat"]);
+  const list = text(await robin.callTool({ name: "list_chats", arguments: {} }));
+  expect(list).toContain("Robin manager");
+  expect(list).not.toContain("Planning");
+  // It may add the spare repository, which list_chats offers.
+  expect(list).toContain("aren't projects yet (add_project): spare");
+  const hidden = await robin.callTool({ name: "describe_chat", arguments: { chat: chat.id } });
+  expect(hidden.isError).toBe(true);
+});
+
+test("manage starts chats only in its folders, with the developer's defaults, and they're its", async () => {
+  const robin = await connect({ authorization: `Bearer ${robinKey}` });
+  const outside = await robin.callTool({ name: "start_chat", arguments: { project: "app", message: "x" } });
+  expect(outside.isError).toBe(true);
+  expect(text(outside)).toContain("isn't in");
+  const started = robin.callTool({ name: "start_chat", arguments: { project: "web", message: "Build the login page", wait_seconds: 0 } });
+  const r = await started;
+  expect(text(r)).toContain("Started chat");
+  const c = created.at(-1)!;
+  expect(c.permissionMode).toBe("auto");
+  expect(c.effort).toBe("high");
+  expect(c.grantedTo).toEqual(["robin"]);
+  expect(c.from!.owner).toBe(true);
+  // It now reaches that chat.
+  expect(text(await robin.callTool({ name: "list_chats", arguments: {} }))).toContain("Build the login page");
+});
+
+test("a chat started by a chat a managing key reaches is that key's too", async () => {
+  const fromManager = await connect({
+    authorization: `Bearer ${machineKey}`,
+    "x-vovka-chat": manager.id,
+    "x-vovka-title": encodeURIComponent(manager.title),
+    "x-vovka-machine": encodeURIComponent("Sam's Mac"),
+  });
+  await fromManager.callTool({ name: "start_chat", arguments: { project: "app", message: "Fix the API" } });
+  expect(created.at(-1)!.grantedTo).toEqual(["robin"]);
+  // A chat Robin doesn't reach starts one: it isn't Robin's.
+  const fromOther = await connect({ authorization: `Bearer ${machineKey}`, "x-vovka-chat": chat.id, "x-vovka-title": "Planning" });
+  await fromOther.callTool({ name: "start_chat", arguments: { project: "app", message: "Unrelated" } });
+  expect(created.at(-1)!.grantedTo).toBeUndefined();
+});
+
+test("add_project takes repositories only inside the key's folders", async () => {
+  const robin = await connect({ authorization: `Bearer ${robinKey}` });
+  for (const bad of ["../etc", "/tmp/x", "~/x"]) {
+    expect((await robin.callTool({ name: "add_project", arguments: { name: bad } })).isError).toBe(true);
+  }
+  expect(text(await robin.callTool({ name: "add_project", arguments: { name: "web" } }))).toContain("already a project");
+  expect(text(await robin.callTool({ name: "add_project", arguments: { name: "spare" } }))).toContain("Added project spare");
+  const missing = await robin.callTool({ name: "add_project", arguments: { name: "brand-new" } });
+  expect(text(missing)).toContain("Set create");
+  expect(existsSync(join(acme, "brand-new"))).toBe(false);
+  expect(text(await robin.callTool({ name: "add_project", arguments: { name: "brand-new", create: true } }))).toContain("Added project brand-new");
+  expect(existsSync(join(acme, "brand-new", ".git"))).toBe(true);
+  // Kim has no manage: no add_project.
+  const kim = await connect({ authorization: `Bearer ${guestKey}` });
+  expect((await kim.listTools()).tools.map((t) => t.name)).not.toContain("add_project");
 });

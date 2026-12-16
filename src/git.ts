@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { ProjectInfo } from "@harness/protocol";
 import { paths } from "./config";
@@ -27,6 +27,13 @@ async function gitWithin(timeoutMs: number, cwd: string, ...args: string[]): Pro
   if (proc.signalCode === "SIGKILL") throw new Error(`git ${args.join(" ")} took longer than ${timeoutMs / 1000} s`);
   if (code !== 0) throw new Error(`git ${args.join(" ")} failed: ${err.trim() || out.trim()}`);
   return out.trim();
+}
+
+/** A new, empty repository at `path` (made if missing), on `main` with one empty commit, so chats can branch from it. */
+export async function initRepo(path: string) {
+  mkdirSync(path, { recursive: true });
+  await git(path, "init", "-b", "main");
+  await git(path, "commit", "--allow-empty", "-m", "Start");
 }
 
 export async function assertRepo(repoPath: string) {

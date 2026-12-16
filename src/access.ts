@@ -1,9 +1,10 @@
 // Who may use this machine's MCP, and where it listens. The app sends the keys it issued (hashed) and the key
 // the developer's own chats use (`access.sync`); the MCP listens on this machine's tailnet addresses, for the
 // other machines and people the developer gave a key, and on loopback, for this machine's own chats.
-import { Capability, type AccessKey, type Peer, type PeerAddress } from "@harness/protocol";
+import { Capability, type AccessKey, type Peer, type PeerAddress, type SessionSummary, type SpawnDefaults } from "@harness/protocol";
 import type { McpHttpServerConfig } from "@anthropic-ai/claude-agent-sdk";
-import { chmodSync, existsSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, realpathSync, rmSync } from "node:fs";
+import { resolve, sep } from "node:path";
 import { networkInterfaces } from "node:os";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { paths, readJson, writeJson } from "./config";
@@ -19,6 +20,8 @@ export interface AccessConfig {
   /** Every machine the app knows, this one included. */
   peers: Peer[];
   keys: AccessKey[];
+  /** How chats started by other chats or keys are set up, unless the starter says. */
+  spawnDefaults?: SpawnDefaults;
 }
 
 let config: AccessConfig | undefined = readJson<AccessConfig | undefined>(paths.access, undefined);
@@ -89,6 +92,37 @@ export interface Caller {
   keyId: string;
   caps: Set<Capability>;
   chat?: { id: string; title: string; machine: string; project?: string };
+  /** The only chats it reaches (and those granted to it); undefined: every chat. */
+  chats?: Set<string>;
+  /** Where `manage` may work: absolute paths on this machine. */
+  folders?: string[];
+}
+
+/** Whether `caller` may see and use chat `s`. */
+export function reaches(caller: Pick<Caller, "keyId" | "chats">, s: Pick<SessionSummary, "id" | "grantedTo">): boolean {
+  return !caller.chats || caller.chats.has(s.id) || !!s.grantedTo?.includes(caller.keyId);
+}
+
+/** A path as this machine sees it: `~` expanded, absolute, symlinks resolved where it exists. */
+export function realPath(path: string): string {
+  const abs = resolve(path.trim().replace(/^~(?=$|\/)/, process.env.HOME ?? "~"));
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/** Whether `path` is `folder` or inside it. */
+export function inside(path: string, folder: string): boolean {
+  const p = realPath(path);
+  const f = realPath(folder);
+  return p === f || p.startsWith(f.endsWith(sep) ? f : f + sep);
+}
+
+/** The keys with `manage` that reach chat `s`: a chat `s` starts is theirs too. */
+export function managersOf(s: Pick<SessionSummary, "id" | "grantedTo">): string[] {
+  return (config?.keys ?? []).filter((k) => k.caps.includes("manage") && reaches({ keyId: k.id, chats: k.chats && new Set(k.chats) }, s)).map((k) => k.id);
 }
 
 const header = (req: Request, name: string) => {
@@ -117,7 +151,14 @@ export function authenticate(req: Request): Caller | undefined {
   }
   const hash = hashKey(bearer);
   const key = config.keys.find((k) => same(k.hash, hash));
-  return key && { name: key.name, keyId: key.id, caps: new Set(key.caps) };
+  if (!key) return undefined;
+  return {
+    name: key.name,
+    keyId: key.id,
+    caps: new Set(key.caps),
+    ...(key.chats ? { chats: new Set(key.chats) } : {}),
+    ...(key.folders?.length ? { folders: key.folders.filter((f) => f.trim()).map(realPath) } : {}),
+  };
 }
 
 const hostOf = (address: string) => (address.includes(":") ? `[${address}]` : address);

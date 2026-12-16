@@ -101,6 +101,8 @@ export const Sender = z.object({
   machine: z.string().optional(),
   project: z.string().optional(),
   replyId: z.string().optional(),
+  /** A key's message to a chat started for that key: what they ask is the chat's task. */
+  owner: z.boolean().optional(),
 });
 export type Sender = z.infer<typeof Sender>;
 
@@ -222,6 +224,8 @@ export interface SessionSummary {
   inProjectFolder?: boolean;
   /** Another chat, or someone with a key, started this one (with `start_chat`). */
   startedBy?: Sender;
+  /** Keys (ids) that reach this chat because it was started for them: by the key, or by a chat it manages. */
+  grantedTo?: string[];
   /** A retro: a chat that reviews the finished chat `of` (titled `title`). It has no worktree of its own. */
   retro?: { of: string; title: string };
   /** What the chat has cost so far at API prices, by Claude Code's estimate. */
@@ -325,15 +329,32 @@ export type PermissionMode = z.infer<typeof PermissionMode>;
 
 /**
  * What a key may do through a machine's MCP. see: list chats; ask: write to a chat and get its reply; read: a
- * chat's recent transcript; start: new chats; change: rename, reconfigure, stop a turn; close: close chats;
- * any_mode: any permission mode for chats it starts or changes (else only default, acceptEdits and plan).
+ * chat's recent transcript; start: new chats in any project; change: rename, reconfigure, stop a turn; close:
+ * close chats; any_mode: any permission mode for chats it starts or changes (else only default, acceptEdits and
+ * plan); manage: start chats in projects inside the key's `folders`, and add repositories there as projects
+ * (creating new ones). With manage, chats started by a chat the key reaches are the key's too.
  */
-export const Capability = z.enum(["see", "ask", "read", "start", "change", "close", "any_mode"]);
+export const Capability = z.enum(["see", "ask", "read", "start", "change", "close", "any_mode", "manage"]);
 export type Capability = z.infer<typeof Capability>;
 
-/** A key the app issued: its name, the SHA-256 of the key (hex) and what it may do. */
-export const AccessKey = z.object({ id: z.string(), name: z.string().min(1), hash: z.string().length(64), caps: z.array(Capability) });
+/**
+ * A key the app issued: its name, the SHA-256 of the key (hex) and what it may do. `chats`: the only chats it
+ * reaches (besides those started for it, see `SessionSummary.grantedTo`); absent, it reaches every chat.
+ * `folders`: where `manage` may work (`~` is the machine's home).
+ */
+export const AccessKey = z.object({
+  id: z.string(),
+  name: z.string().min(1),
+  hash: z.string().length(64),
+  caps: z.array(Capability),
+  chats: z.array(z.string()).optional(),
+  folders: z.array(z.string()).optional(),
+});
 export type AccessKey = z.infer<typeof AccessKey>;
+
+/** How chats that other chats or keys start are set up, unless the starter says otherwise (the developer's pick). */
+export const SpawnDefaults = z.object({ permissionMode: PermissionMode.optional(), model: z.string().optional(), effort: EffortLevel.optional() });
+export type SpawnDefaults = z.infer<typeof SpawnDefaults>;
 
 // ---------------------------------------------------------------- client → worker commands
 
@@ -373,6 +394,8 @@ export const Command = z.discriminatedUnion("type", [
     attachments: z.array(Attachment).max(20).optional(),
     /** Another chat, or a key, is starting it (`start_chat`). */
     from: Sender.optional(),
+    /** Keys that reach the new chat (see `SessionSummary.grantedTo`). */
+    grantedTo: z.array(z.string()).optional(),
   }),
   /** The slash commands Claude Code offers in a project, before any session there (for a new chat's / menu). */
   z.object({ type: z.literal("project.commands"), project: z.string() }),
@@ -407,6 +430,7 @@ export const Command = z.discriminatedUnion("type", [
     self: z.object({ id: z.string(), name: z.string() }),
     peers: z.array(Peer),
     keys: z.array(AccessKey),
+    spawnDefaults: SpawnDefaults.optional(),
   }),
   /** Stop the current turn and send this queued message next. */
   z.object({ type: z.literal("session.sendNow"), sessionId: z.string(), messageId: z.string() }),

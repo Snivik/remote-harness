@@ -109,6 +109,15 @@ test("only /mcp, only with a key", async () => {
   expect((await handle(new Request("http://x/mcp", { headers: { authorization: `Bearer ${guestKey}` } }))).status).toBe(405);
 });
 
+test("through the public tunnel only issued keys work, never the machine key", async () => {
+  const get = (key: string, headers = {}) => handle(new Request("http://x/mcp", { headers: { authorization: `Bearer ${key}`, ...headers } })).then((r) => r.status);
+  const tunnel = { "tailscale-funnel-request": "?1", "x-forwarded-for": "203.0.113.9" };
+  // 405: let in (it only takes POST).
+  expect(await get(machineKey)).toBe(405);
+  expect(await get(guestKey, tunnel)).toBe(405);
+  expect(await get(machineKey, tunnel)).toBe(401);
+});
+
 test("a chat gets one server per machine, with the machine key and its own name", () => {
   const { servers, machines } = chatServers({ id: "abc", title: "Тест", project: "app" });
   // The name the developer gave a machine's MCP (made fit for tool names), else vovka-<machine>.

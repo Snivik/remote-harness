@@ -13,6 +13,7 @@ import type { ClaudeStatus } from "@harness/protocol";
 import { listModels, machineUsage, projectCommands, Session } from "./session";
 import { noteRateLimit, toUsage, usageFromEvents, type RateLimits } from "./usage";
 import { chatServers, selfName, startAccessServer, syncAccess } from "./access";
+import { refreshTunnel, setTunnel, tunnel } from "./tunnel";
 import { mcpRespond, Replies } from "./mcp";
 import { digest } from "./digest";
 import { EventLog } from "./eventlog";
@@ -60,6 +61,7 @@ export class Manager {
       models: this.models,
       updates: updates(),
       ...(this.peers?.address() ? { peer: this.peers.address() } : {}),
+      tunnel: tunnel(),
     };
   }
 
@@ -78,6 +80,12 @@ export class Manager {
         }),
       () => this.infoChanged(),
     );
+    this.lookForTunnel();
+  }
+
+  /** Someone may have opened or closed the tunnel with Tailscale itself: look, without holding anything up. */
+  private lookForTunnel() {
+    void refreshTunnel().then((changed) => changed && this.infoChanged());
   }
 
   /** Called when what `info()` returns changes (projects, Claude login), so connected clients get a fresh hello. */
@@ -276,7 +284,15 @@ export class Manager {
       }
       case "access.sync":
         syncAccess({ machineKey: command.machineKey, self: command.self, peers: command.peers, keys: command.keys, ...(command.spawnDefaults ? { spawnDefaults: command.spawnDefaults } : {}) });
+        // The app just connected (or changed the keys).
+        this.lookForTunnel();
         return {};
+      case "tunnel.set":
+        try {
+          return await setTunnel(command.on);
+        } finally {
+          this.infoChanged();
+        }
       case "session.read": {
         const s = this.session(command.sessionId);
         return { text: digest(s.log.since(0), command.last ?? 5) };

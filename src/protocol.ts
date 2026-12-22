@@ -311,6 +311,13 @@ export interface WorkerInfo {
   updates?: ClientUpdate[];
   /** Where this machine's MCP listens on the tailnet (for other machines' chats and keys); absent while it isn't. */
   peer?: PeerAddress;
+  /** The public tunnel to this machine's MCP; empty while there's none, absent on workers that can't open one. */
+  tunnel?: Tunnel;
+}
+
+/** A machine's MCP on the internet, through Tailscale Funnel: its whole address, /mcp included. */
+export interface Tunnel {
+  url?: string;
 }
 
 /** Where a worker's MCP listens: its tailnet addresses and the port (the path is /mcp). */
@@ -432,6 +439,11 @@ export const Command = z.discriminatedUnion("type", [
     keys: z.array(AccessKey),
     spawnDefaults: SpawnDefaults.optional(),
   }),
+  /**
+   * Open or close a public tunnel (Tailscale Funnel) to this machine's MCP, for keys used outside the tailnet.
+   * Tailscale keeps it across restarts. Answers the `Tunnel`; `WorkerInfo.tunnel` follows.
+   */
+  z.object({ type: z.literal("tunnel.set"), on: z.boolean() }),
   /** Stop the current turn and send this queued message next. */
   z.object({ type: z.literal("session.sendNow"), sessionId: z.string(), messageId: z.string() }),
   /**

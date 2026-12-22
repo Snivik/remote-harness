@@ -1,6 +1,7 @@
 // Who may use this machine's MCP, and where it listens. The app sends the keys it issued (hashed) and the key
 // the developer's own chats use (`access.sync`); the MCP listens on this machine's tailnet addresses, for the
-// other machines and people the developer gave a key, and on loopback, for this machine's own chats.
+// other machines and people the developer gave a key, and on loopback, for this machine's own chats and the
+// public tunnel (tunnel.ts), when it's open.
 import { Capability, type AccessKey, type Peer, type PeerAddress, type SessionSummary, type SpawnDefaults } from "@harness/protocol";
 import type { McpHttpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import { chmodSync, existsSync, realpathSync, rmSync } from "node:fs";
@@ -135,11 +136,18 @@ const header = (req: Request, name: string) => {
   }
 };
 
-/** The caller a request's key stands for; undefined without a key the app issued. */
+/** Whether a request came through a proxy such as the public tunnel; Tailscale marks those itself. */
+const proxied = (req: Request) => req.headers.has("tailscale-funnel-request") || req.headers.has("x-forwarded-for") || req.headers.has("x-forwarded-host");
+
+/**
+ * The caller a request's key stands for; undefined without a key the app issued. The machine key works only from
+ * the developer's machines, which come straight here: not through the public tunnel.
+ */
 export function authenticate(req: Request): Caller | undefined {
   const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
   if (!bearer || !config) return undefined;
   if (same(bearer, config.machineKey)) {
+    if (proxied(req)) return undefined;
     const id = header(req, "x-vovka-chat");
     const machine = header(req, "x-vovka-machine") ?? "another machine";
     return {

@@ -1,0 +1,91 @@
+# Tests, then the installer for real on fresh Ubuntu and macOS machines. A tag vX.Y.Z also publishes a release with
+# the program and its installer.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.2"
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run test
+      - name: A release tag matches the version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^  "version": "\(.*\)",/\1/p' package.json)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::Tag $GITHUB_REF_NAME doesn't match package.json's $version"; exit 1; }
+      - run: scripts/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  install:
+    name: Install on ${{ matrix.os }}
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Install, make a key and call the MCP with it
+        run: |
+          export REMOTE_HARNESS_URL="file://$PWD/dist"
+          sh dist/install.sh --yes --local --name ci
+          export PATH="$HOME/.local/bin:$PATH"
+          remote-harness
+          remote-harness key add caller --json > key.json
+          token=$(python3 -c 'import json; print(json.load(open("key.json"))["token"])')
+          url=$(python3 -c 'import json; print(json.load(open("key.json"))["url"])')
+          ask() { curl -sS -X POST "$url" -H "Authorization: Bearer $1" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_chats","arguments":{}}}'; }
+          ask "$token" | tee /dev/stderr | grep -q "projects: workspace"
+          ask wrong | grep -q "not allowed"
+          remote-harness key remove caller
+          ask "$token" | grep -q "not allowed"
+          remote-harness uninstall
+          ! curl -sS -m 5 "$url"
+
+  release:
+    name: Release
+    if: github.ref_type == 'tag'
+    needs: install
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v v="$version" 'index($0, "## " v) == 1 {on = 1; next} on && /^## / {exit} on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/remote-harness.js dist/install.sh --title "remote-harness $version" --notes-file notes.md --verify-tag

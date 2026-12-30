@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { LoggedMessage } from "@harness/protocol";
+import type { LoggedMessage } from "./protocol";
 import { digest } from "./digest";
 
 let seq = 0;

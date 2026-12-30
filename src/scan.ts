@@ -2,7 +2,7 @@
 // mount, or macOS waiting for someone to allow access to Desktop/Documents/Downloads on the machine's screen. The
 // worker must never stall on that (it runs every session), so reads run in a child process with a time limit
 // and the child is killed when it's up.
-import type { FolderEntry, FolderListing } from "@harness/protocol";
+import type { FolderEntry, FolderListing } from "./protocol";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";

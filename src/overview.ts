@@ -1,7 +1,7 @@
 // What the MCP says about a chat without its transcript: what it's on (status, ticket), what it has raised (PRs,
-// stacks) and, for keys that may read, its other pins. Enough for another agent to tell whether the developer is
+// stacks) and, for keys that may read, its other pins. Enough for another agent to tell whether the owner is
 // already working on something.
-import type { Link, PrStatus, SessionSummary, Ticket } from "@harness/protocol";
+import type { Link, PrStatus, SessionSummary, Ticket } from "./protocol";
 
 /** "5m ago", "3h ago", "2d ago". */
 export function ago(iso: string, now = Date.now()): string {
@@ -56,9 +56,10 @@ export function chatLine(s: SessionSummary, me = false, now = Date.now()): strin
   const status = [s.state, s.phase, s.statusLine].filter(Boolean).join(" · ");
   const prs = s.links.map((l) => prText(l, false)).filter(Boolean);
   const extra = [
-    s.inProjectFolder ? `project folder (${s.branch || "?"})` : s.branch && `branch ${s.branch}`,
+    s.manager ? `this machine's manager, in ${s.worktreePath}` : s.inProjectFolder ? `project folder${s.branch ? ` (${s.branch})` : ""}` : s.branch && `branch ${s.branch}`,
     `active ${ago(s.updatedAt, now)}`,
-    s.pendingPermissions ? `${s.pendingPermissions} permission prompt(s) waiting for the developer` : "",
+    s.pendingPermissions ? `${s.pendingPermissions} permission prompt(s) waiting for an answer` : "",
+    s.refused?.length ? `${s.refused.length} step(s) refused by Claude's permission check, for a person to allow` : "",
     s.queued?.length ? `${s.queued.length} message(s) queued` : "",
     s.startedBy ? `started by “${s.startedBy.title}”${s.startedBy.chat ? ` (${s.startedBy.chat})` : ""}` : "",
     s.retro ? `retro of “${s.retro.title}”` : "",
@@ -78,12 +79,13 @@ export function chatLine(s: SessionSummary, me = false, now = Date.now()): strin
 export function chatCard(s: SessionSummary, pins: boolean, now = Date.now()): string {
   const lines = [
     `# “${s.title}”`,
-    `id ${s.id} · project ${s.project}${s.inProjectFolder ? ` · in the project folder (${s.branch || "?"})` : ` · branch ${s.branch}`}`,
+    `id ${s.id} · project ${s.project}${s.inProjectFolder ? ` · in the project folder${s.branch ? ` (${s.branch})` : ""}` : ` · branch ${s.branch}`}`,
     `state ${s.state} · phase ${s.phase}${s.statusLine ? ` · ${s.statusLine}` : ""}`,
     `started ${ago(s.createdAt, now)} · active ${ago(s.updatedAt, now)}${s.activeModel ?? s.model ? ` · model ${s.activeModel ?? s.model}` : ""}`,
   ];
   if (s.startedBy) lines.push(`started by “${s.startedBy.title}”${s.startedBy.chat ? ` (chat ${s.startedBy.chat} on ${s.startedBy.machine})` : " (with a key)"}`);
-  if (s.pendingPermissions) lines.push(`${s.pendingPermissions} permission prompt(s) waiting for the developer`);
+  if (s.pendingPermissions) lines.push(`${s.pendingPermissions} permission prompt(s) waiting for an answer`);
+  if (s.refused?.length) lines.push(`${s.refused.length} step(s) refused by Claude's permission check, for a person to allow`);
   if (s.queued?.length) lines.push(`${s.queued.length} message(s) queued`);
   if (s.ticket) lines.push("", `## Ticket`, `${ticketText(s.ticket)}${s.ticket.url ? ` ${s.ticket.url}` : ""}`);
   const prs = s.links.map((l) => prText(l, true)).filter(Boolean);

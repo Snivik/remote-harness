@@ -1,20 +1,22 @@
-// Who may use this machine's MCP, and where it listens. The app sends the keys it issued (hashed) and the key
-// the developer's own chats use (`access.sync`); the MCP listens on this machine's tailnet addresses, for the
-// other machines and people the developer gave a key, and on loopback, for this machine's own chats and the
-// public tunnel (tunnel.ts), when it's open.
-import { Capability, type AccessKey, type Peer, type PeerAddress, type SessionSummary, type SpawnDefaults } from "@harness/protocol";
+// Who may use this machine's MCP, and where it listens. Keys come from two places: the ones issued here
+// (`remote-harness key`, kept in keys.json), and, when an app such as Vovka looks after this machine, the ones
+// it issued (`access.sync`, kept in access.json) with the key the chats of all its machines use. Keys are kept as
+// hashes. The MCP listens on this machine's tailnet addresses, for other machines and people with a key, and on
+// loopback, for this machine's own chats and the public tunnel (tunnel.ts), when it's open.
+import { Capability, type AccessKey, type Peer, type PeerAddress, type SessionSummary, type SpawnDefaults } from "./protocol";
 import type { McpHttpServerConfig } from "@anthropic-ai/claude-agent-sdk";
-import { chmodSync, existsSync, realpathSync, rmSync } from "node:fs";
+import { realpathSync, rmSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { networkInterfaces } from "node:os";
-import { createHash, timingSafeEqual } from "node:crypto";
-import { paths, readJson, writeJson } from "./config";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { paths, readEnv, readJson, writeJson } from "./config";
 
-export const MCP_PORT = Number(process.env.HARNESS_PEER_PORT) || 47217;
+/** 47217 unless said otherwise, to this process or (by setup, when that was taken) in the service's own variables. */
+export const MCP_PORT = Number(process.env.HARNESS_PEER_PORT ?? readEnv().HARNESS_PEER_PORT) || 47217;
 export const ALL_CAPS: Capability[] = [...Capability.options];
 
 export interface AccessConfig {
-  /** What the developer's own chats use: every capability, and they may say which chat is calling. */
+  /** What the owner's own chats use: every capability, and they may say which chat is calling. */
   machineKey: string;
   /** The app's id and name for this machine. */
   self: { id: string; name: string };
@@ -25,30 +27,83 @@ export interface AccessConfig {
   spawnDefaults?: SpawnDefaults;
 }
 
-let config: AccessConfig | undefined = readJson<AccessConfig | undefined>(paths.access, undefined);
+/** What this machine keeps for itself: the key its own chats use when there's no app, and the keys issued here. */
+export interface LocalAccess {
+  machineKey: string;
+  keys: AccessKey[];
+  spawnDefaults?: SpawnDefaults;
+}
+
+/** What the app sent, if one looks after this machine. */
+let app: AccessConfig | undefined = readJson<AccessConfig | undefined>(paths.access, undefined);
+
+let local: LocalAccess | undefined;
+let localStamp = "";
+
+/** The keys issued here. The command line changes the file while the worker runs: read it again when it changed. */
+export function localAccess(): LocalAccess | undefined {
+  let stamp = "";
+  try {
+    const s = statSync(paths.keys);
+    stamp = `${s.ino}:${s.mtimeMs}:${s.size}`;
+  } catch {
+    // none yet
+  }
+  if (stamp !== localStamp) {
+    localStamp = stamp;
+    local = stamp ? readJson<LocalAccess | undefined>(paths.keys, undefined) : undefined;
+  }
+  return local;
+}
+
+/** Change what's kept here, starting it if there's nothing yet. */
+export function changeLocal(change: (now: LocalAccess) => LocalAccess): LocalAccess {
+  const next = change(localAccess() ?? { machineKey: randomBytes(32).toString("hex"), keys: [] });
+  writeJson(paths.keys, next, true);
+  return next;
+}
+
+/** The worker's own name for this machine, for when no app has given it one. */
+let ownName = "this machine";
+
+/** The worker starts: without an app, its chats need a key of their own to reach each other. */
+export function startAccess(name: string) {
+  ownName = name;
+  if (!app && !localAccess()) changeLocal((now) => now);
+}
+
+/** Whether an app such as Vovka looks after this machine: someone watches its chats, and it keeps their memory. */
+export const hasApp = () => app !== undefined;
+
+/** Whose machine this is, as chats and callers are told: with an app, a developer who watches the chats. */
+export const owner = () => (app ? "the developer" : "the owner");
 
 export function accessConfig(): AccessConfig | undefined {
-  return config;
+  const here = localAccess();
+  if (app) {
+    const spawnDefaults = app.spawnDefaults ?? here?.spawnDefaults;
+    return { ...app, keys: [...app.keys, ...(here?.keys ?? [])], ...(spawnDefaults ? { spawnDefaults } : {}) };
+  }
+  return here && { self: { id: "local", name: ownName }, peers: [], ...here };
 }
 
 /** Keep what the app sent; on disk (only this user can read it) so it outlives a restart and the app closing. */
 export function syncAccess(next: AccessConfig) {
-  config = next;
-  writeJson(paths.access, next);
-  if (existsSync(paths.access)) chmodSync(paths.access, 0o600);
+  app = next;
+  writeJson(paths.access, next, true);
   // What the worker kept before the MCP: the old shared key.
   rmSync(paths.legacyPeers, { force: true });
 }
 
 /** The app's name for this machine, once it has said; else the worker's own. */
 export function selfName(fallback: string): string {
-  return config?.self.name ?? fallback;
+  return app?.self.name ?? fallback;
 }
 
-/** The default MCP server name for a machine: `vovka-` and its name, as tool names allow. */
+/** The default MCP server name for a machine: its name as tool names allow, after `vovka-` where that app is used. */
 export function serverName(machine: string): string {
   const slug = machine.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24).replace(/-+$/, "");
-  return `vovka-${slug || "machine"}`;
+  return `${app ? "vovka-" : ""}${slug || "machine"}`;
 }
 
 /** A name the developer gave a machine's MCP server, as tool names allow (letters, digits, - and _; 32 at most). */
@@ -60,7 +115,7 @@ export function cleanServerName(name: string | undefined): string | undefined {
 
 /** The MCP server name of the machine the app calls `machine`: the one the developer gave it, else the default. */
 export function serverFor(machine: string): string {
-  const peer = config?.peers.find((p) => p.name === machine);
+  const peer = app?.peers.find((p) => p.name === machine);
   return cleanServerName(peer?.mcp) ?? serverName(machine);
 }
 
@@ -87,7 +142,7 @@ function same(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
-/** Who is calling: a key's name and what it may do; `chat` when one of the developer's chats says it's calling. */
+/** Who is calling: a key's name and what it may do; `chat` when one of the owner's own chats says it's calling. */
 export interface Caller {
   name: string;
   keyId: string;
@@ -97,6 +152,8 @@ export interface Caller {
   chats?: Set<string>;
   /** Where `manage` may work: absolute paths on this machine. */
   folders?: string[];
+  /** The key was issued on this machine, not by an app: nobody else may be there to answer its chats' prompts. */
+  local?: boolean;
 }
 
 /** Whether `caller` may see and use chat `s`. */
@@ -123,7 +180,7 @@ export function inside(path: string, folder: string): boolean {
 
 /** The keys with `manage` that reach chat `s`: a chat `s` starts is theirs too. */
 export function managersOf(s: Pick<SessionSummary, "id" | "grantedTo">): string[] {
-  return (config?.keys ?? []).filter((k) => k.caps.includes("manage") && reaches({ keyId: k.id, chats: k.chats && new Set(k.chats) }, s)).map((k) => k.id);
+  return (accessConfig()?.keys ?? []).filter((k) => k.caps.includes("manage") && reaches({ keyId: k.id, chats: k.chats && new Set(k.chats) }, s)).map((k) => k.id);
 }
 
 const header = (req: Request, name: string) => {
@@ -140,11 +197,12 @@ const header = (req: Request, name: string) => {
 const proxied = (req: Request) => req.headers.has("tailscale-funnel-request") || req.headers.has("x-forwarded-for") || req.headers.has("x-forwarded-host");
 
 /**
- * The caller a request's key stands for; undefined without a key the app issued. The machine key works only from
- * the developer's machines, which come straight here: not through the public tunnel.
+ * The caller a request's key stands for; undefined without a key issued here or by the app. The machine key works
+ * only from the owner's own machines, which come straight here: not through the public tunnel.
  */
 export function authenticate(req: Request): Caller | undefined {
   const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+  const config = accessConfig();
   if (!bearer || !config) return undefined;
   if (same(bearer, config.machineKey)) {
     if (proxied(req)) return undefined;
@@ -166,6 +224,7 @@ export function authenticate(req: Request): Caller | undefined {
     caps: new Set(key.caps),
     ...(key.chats ? { chats: new Set(key.chats) } : {}),
     ...(key.folders?.length ? { folders: key.folders.filter((f) => f.trim()).map(realPath) } : {}),
+    ...(localAccess()?.keys.some((k) => k.id === key.id) ? { local: true } : {}),
   };
 }
 
@@ -176,6 +235,7 @@ const hostOf = (address: string) => (address.includes(":") ? `[${address}]` : ad
  * all with the machine key and the chat's own name, so the machine it writes to knows who's writing.
  */
 export function chatServers(chat: { id: string; title: string; project: string }): { servers: Record<string, McpHttpServerConfig>; machines: { server: string; name: string; here: boolean }[] } {
+  const config = accessConfig();
   if (!config) return { servers: {}, machines: [] };
   const headers = {
     authorization: `Bearer ${config.machineKey}`,
@@ -209,7 +269,7 @@ export function accessHandler(respond: Respond) {
     const url = new URL(req.url);
     if (url.pathname !== "/mcp") return new Response("not found", { status: 404 });
     const caller = authenticate(req);
-    if (!caller) return Response.json({ error: "not allowed: this needs a key from Vovka" }, { status: 401 });
+    if (!caller) return Response.json({ error: "not allowed: this needs one of this machine's keys, as `Authorization: Bearer <key>`" }, { status: 401 });
     // Stateless: no server-to-client stream, no sessions to end.
     if (req.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } });
     // An `ask` may wait minutes for the chat's reply.

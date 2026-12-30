@@ -1,6 +1,10 @@
-import type { Command, Link, ModelOption, PrStatus, PermissionRequest, ProjectInfo, SessionSummary, WorkerEvent, WorkerInfo } from "@harness/protocol";
+import type { Command, Link, ManagerSettings, ManagerStatus, ModelOption, PhoneStatus, PrStatus, PermissionRequest, ProjectInfo, SessionSummary, WorkerEvent, WorkerInfo } from "./protocol";
 import { hostname } from "node:os";
-import { addProject, paths, readJson, saveConfig, writeJson, type WorkerConfig } from "./config";
+import { addProject, MANAGER_DEFAULTS, paths, readJson, saveConfig, writeJson, type WorkerConfig } from "./config";
+import { MANAGER_ALLOWED, machineServer, managerBrief, managerPermissions } from "./caretaker";
+import { Guard, GUARD_EVERY } from "./guard";
+import { byChat, end, linuxMemory, processes } from "./processes";
+import { EVERY, Watcher } from "./watcher";
 import { assertRepo, createWorktree, currentBranch, defaultBranch, removeWorktree, slugify } from "./git";
 import { fetchPr, stackSummary } from "./github";
 import { claudeStatus, loginFinish, loginStart, WORKER_VERSION } from "./machine";
@@ -8,11 +12,12 @@ import { findRepos, isRepo, listFolder } from "./scan";
 import { legacyProjectMemory, memoryPrompt, projectMemory, remember, setProjectMemory, syncMemory, usePreferences, watchMemory } from "./memory";
 import { ackUpdates, loadBrief, loadContext, makeRetroDir, pushUpdate, removeRetroDir, retroBrief, retroPrompt, retroServer, saveBrief, saveContext, updates } from "./retro";
 import * as service from "./service";
+import { mkdirSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import type { ClaudeStatus } from "@harness/protocol";
-import { listModels, machineUsage, projectCommands, Session } from "./session";
+import type { ClaudeStatus } from "./protocol";
+import { endedSubagents, listModels, machineUsage, projectCommands, Session } from "./session";
 import { noteRateLimit, toUsage, usageFromEvents, type RateLimits } from "./usage";
-import { chatServers, selfName, startAccessServer, syncAccess } from "./access";
+import { chatServers, selfName, startAccess, startAccessServer, syncAccess } from "./access";
 import { refreshTunnel, setTunnel, tunnel } from "./tunnel";
 import { mcpRespond, Replies } from "./mcp";
 import { digest } from "./digest";
@@ -29,7 +34,7 @@ export class Manager {
     const saved = readJson<SessionSummary[]>(paths.sessions, []);
     for (const summary of saved) {
       // Nothing survives a worker restart; sessions resume on their next message.
-      const restored: SessionSummary = { ...summary, state: "stopped", pendingPermissions: 0, workerId: cfg.workerId };
+      const restored: SessionSummary = { ...summary, state: "stopped", pendingPermissions: 0, phoneUrl: undefined, subagents: endedSubagents(summary.subagents), workerId: cfg.workerId };
       this.sessions.set(summary.id, this.makeSession(restored));
     }
     // What Claude adds to a project's memory goes to the app with the next hello.
@@ -61,8 +66,171 @@ export class Manager {
       models: this.models,
       updates: updates(),
       ...(this.peers?.address() ? { peer: this.peers.address() } : {}),
+      manager: this.managerStatus(),
+      phone: this.phone(),
       tunnel: tunnel(),
     };
+  }
+
+  private phoneProblem?: string;
+  private phone = (): PhoneStatus => ({ on: this.cfg.phone ?? false, ...(this.cfg.phone && this.phoneProblem ? { problem: this.phoneProblem } : {}) });
+
+  /** Every running chat in the Claude app too, or none; ones that start later follow. */
+  private async setPhone(on: boolean): Promise<PhoneStatus> {
+    this.cfg.phone = on;
+    this.phoneProblem = undefined;
+    saveConfig(this.cfg);
+    await Promise.race([Promise.all([...this.sessions.values()].map((s) => s.setPhone(on))), Bun.sleep(20_000)]);
+    this.infoChanged();
+    return this.phone();
+  }
+
+  // ---------------------------------------------------------------- the machine's manager
+
+  private restarts: ManagerStatus["restarts"] = [];
+  private watcher = new Watcher({
+    target: () => this.caretaker()?.vitals(),
+    restart: (why, failures) => this.restartManager(why, failures),
+    deadline: () => (this.cfg.manager?.deadlineMinutes ?? MANAGER_DEFAULTS.deadlineMinutes) * 60_000,
+  });
+  private watching?: ReturnType<typeof setInterval>;
+
+  /** The manager's chat, while it's on. */
+  private caretaker(): Session | undefined {
+    return this.cfg.manager?.on ? [...this.sessions.values()].find((s) => s.summary.manager) : undefined;
+  }
+
+  private managerStatus(): ManagerStatus {
+    const chat = this.caretaker()?.summary.id;
+    return { ...MANAGER_DEFAULTS, ...this.cfg.manager, ...(chat ? { chat } : {}), restarts: this.restarts };
+  }
+
+  /** Bring the manager up when it's on, and keep it up. Called once the worker serves its MCP. */
+  startManager() {
+    if (this.cfg.manager?.on) (this.caretaker() ?? this.newManagerChat()).wake();
+    // Turned off while the worker wasn't running.
+    else for (const s of this.sessions.values()) if (s.summary.manager) void this.removeManagerChat(s);
+    this.watcher.reset();
+    this.watching ??= setInterval(() => void this.watcher.tick().catch((e) => console.error(`the manager's watcher: ${e}`)), EVERY);
+  }
+
+  /** Each running chat's Claude Code: chat id → process id. */
+  private claudes = () => new Map([...this.sessions.values()].flatMap((s) => (s.pid ? [[s.summary.id, s.pid] as const] : [])));
+
+  private guarding?: ReturnType<typeof setInterval>;
+  /** Keep the chats from using up the machine's memory (guard.ts). A Mac swaps in time by itself. */
+  startGuard() {
+    if (process.platform !== "linux") return;
+    const minute = 60_000;
+    const guard = new Guard({
+      memory: linuxMemory,
+      idle: () =>
+        [...this.sessions.values()]
+          .map((s) => ({ id: s.summary.id, since: s.idleSince() }))
+          .filter((s) => s.since !== undefined && Date.now() - s.since > minute / 2)
+          .sort((a, b) => a.since! - b.since!)
+          .map((s) => s.id),
+      release: (chat) => {
+        console.error(`${new Date().toISOString()} memory is low: stopping the idle chat ${chat}`);
+        this.session(chat).stop();
+      },
+      chats: async () => byChat(await processes(), this.claudes()),
+      kill: (chat, p, why) => {
+        const what = p.command.length > 120 ? `${p.command.slice(0, 120)}…` : p.command;
+        console.error(`${new Date().toISOString()} ending process ${p.pid} of chat ${chat} (${what}): ${why}`);
+        try {
+          process.kill(p.pid, "SIGKILL");
+        } catch {
+          return; // it just ended
+        }
+        const s = this.sessions.get(chat);
+        if (s?.pid === p.pid) s.stop(`The chat was stopped: ${why}.`);
+        else s?.note(`The harness ended \`${what}\`: ${why}.`);
+      },
+    });
+    this.guarding ??= setInterval(() => void guard.tick().catch((e) => console.error(`the memory guard: ${e}`)), GUARD_EVERY);
+  }
+
+  private newManagerChat(): Session {
+    const m = this.cfg.manager!;
+    const now = new Date().toISOString();
+    const summary: SessionSummary = {
+      id: crypto.randomUUID(),
+      workerId: this.cfg.workerId,
+      project: "manager",
+      title: "Manager",
+      branch: "",
+      worktreePath: m.folder,
+      state: "idle",
+      phase: "idle",
+      phaseSource: "inferred",
+      subagents: [],
+      links: [],
+      pendingPermissions: 0,
+      createdAt: now,
+      updatedAt: now,
+      lastSeq: 0,
+      permissionMode: "auto",
+      model: m.model,
+      effort: m.effort,
+      inProjectFolder: true,
+      manager: true,
+    };
+    const session = this.makeSession(summary);
+    this.sessions.set(summary.id, session);
+    session.update({});
+    return session;
+  }
+
+  /** Take a manager chat away; its log stays on disk. */
+  private async removeManagerChat(s: Session) {
+    this.sessions.delete(s.summary.id);
+    const started = await this.startedBy(s);
+    s.stop("The manager was turned off.");
+    await end(started);
+    this.emit({ type: "session.removed", sessionId: s.summary.id });
+    this.scheduleSave();
+  }
+
+  /** A chat's Claude Code and everything it started, by process id. */
+  private async startedBy(s: Session): Promise<number[]> {
+    if (!s.pid) return [];
+    return (byChat(await processes(), new Map([[s.summary.id, s.pid]])).get(s.summary.id) ?? []).map((p) => p.pid);
+  }
+
+  private async restartManager(why: string, failures: number) {
+    const s = this.caretaker();
+    if (!s) return;
+    console.error(`${new Date().toISOString()} restarting the manager: ${why}`);
+    this.restarts = [...this.restarts, { at: new Date().toISOString(), why }].slice(-10);
+    // Its conversation may be what's broken (it can't be opened any more): after a few tries, begin a new one.
+    if (failures === 4) {
+      await this.removeManagerChat(s);
+      this.newManagerChat().wake();
+    } else {
+      const started = await this.startedBy(s);
+      await s.revive(`The manager was restarted: ${why}.`, async () => void (await end(started)));
+    }
+    this.infoChanged();
+  }
+
+  private async setManager(change: Partial<ManagerSettings>): Promise<ManagerStatus> {
+    const was = { ...MANAGER_DEFAULTS, ...this.cfg.manager };
+    const next = { ...was, ...change };
+    next.folder = resolve(next.folder.replace(/^~(?=$|\/)/, process.env.HOME ?? "~"));
+    if (!statSync(next.folder, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`There's no folder ${next.folder}`);
+    const now = this.caretaker();
+    this.cfg.manager = next;
+    saveConfig(this.cfg);
+    if (now && (!next.on || next.folder !== was.folder)) await this.removeManagerChat(now);
+    if (next.on) {
+      const chat = this.caretaker() ?? this.newManagerChat();
+      if (chat === now && (next.model !== was.model || next.effort !== was.effort)) await chat.configure({ model: next.model, effort: next.effort });
+      chat.wake();
+    }
+    this.watcher.reset();
+    this.infoChanged();
+    return this.managerStatus();
   }
 
   private peers?: ReturnType<typeof startAccessServer>;
@@ -71,6 +239,7 @@ export class Manager {
 
   /** Serve this machine's MCP: on loopback for its own chats, on its tailnet addresses for the rest. */
   listenForPeers() {
+    startAccess(this.cfg.name);
     this.peers = startAccessServer(
       (req, caller) =>
         mcpRespond(req, caller, {
@@ -103,6 +272,8 @@ export class Manager {
 
   private emit = (event: WorkerEvent) => {
     for (const l of this.listeners) l(event);
+    // Whoever waits for this chat's answer may be the one to ask.
+    if (event.type === "permission.request") this.replies.nudge(event.request.sessionId);
     // A PR link we haven't checked yet: check it now rather than waiting for the next poll.
     const unchecked = (l: Link) =>
       (l.kind === "pr" && !l.pr && !this.prMisses.has(l.url)) || !!l.stack?.prs.some((p) => !p.pr && !this.prMisses.has(p.url));
@@ -175,6 +346,13 @@ export class Manager {
     // Sessions from before per-session modes follow their project's.
     summary.permissionMode ??= this.project(summary.project)?.permissionMode ?? "default";
     const project = summary.project;
+    const machine = () => ({
+      name: selfName(this.cfg.name),
+      folder: summary.worktreePath,
+      chats: () => [...this.sessions.values()].map((s) => s.summary),
+      running: this.claudes,
+      stop: (chat: string, why: string) => this.session(chat).stop(why),
+    });
     return new Session(summary, {
       emit: this.emit,
       changed: () => this.scheduleSave(),
@@ -185,6 +363,7 @@ export class Manager {
       rewriteMemory: (memory) => setProjectMemory(project, memory),
       mcp: chatServers,
       reply: (chat, id, message) => this.replies.answer(chat, id, message),
+      turnEnded: (id, end) => this.replies.ended(id, end),
       retro: summary.retro && {
         brief: () => loadBrief(summary.id),
         server: () =>
@@ -215,6 +394,24 @@ export class Manager {
               }
             },
           }),
+      },
+      ...(summary.manager
+        ? {
+            manager: {
+              brief: () => managerBrief(selfName(this.cfg.name), { ...MANAGER_DEFAULTS, ...this.cfg.manager }),
+              server: () => machineServer(machine()),
+              allowed: MANAGER_ALLOWED,
+              settings: managerPermissions,
+            },
+          }
+        : {}),
+      phone: {
+        on: () => this.cfg.phone ?? false,
+        failed: (why) => {
+          if (why === this.phoneProblem) return;
+          this.phoneProblem = why;
+          this.infoChanged();
+        },
       },
       linear: {
         workspace: () => this.project(project)?.linearWorkspace,
@@ -293,17 +490,23 @@ export class Manager {
         } finally {
           this.infoChanged();
         }
+      case "phone.set":
+        return { phone: await this.setPhone(command.on) };
       case "session.read": {
         const s = this.session(command.sessionId);
         return { text: digest(s.log.since(0), command.last ?? 5) };
       }
       case "projects.add": {
         const repoPath = resolve(command.repoPath.replace(/^~(?=$|\/)/, process.env.HOME ?? "~"));
-        // Sessions branch off into worktrees, so a project must be a repository's top level, not a folder inside one.
-        if (!isRepo(repoPath)) throw new Error(`${repoPath} isn't the top of a git repository (there's no .git in it)`);
-        await assertRepo(repoPath);
         const name = command.name.trim() || basename(repoPath);
-        const base = command.base ?? (await defaultBranch(repoPath));
+        // Sessions branch off into worktrees from a repository's top level, not a folder inside one; in a plain
+        // folder they work right there.
+        let base = "";
+        if (isRepo(repoPath)) {
+          await assertRepo(repoPath);
+          base = command.base ?? (await defaultBranch(repoPath));
+        } else if (command.plain) mkdirSync(repoPath, { recursive: true });
+        else throw new Error(`${repoPath} isn't the top of a git repository (there's no .git in it)`);
         const project = addProject(this.cfg, name, repoPath, base, command.permissionMode ?? "default");
         this.infoChanged();
         return { project };
@@ -358,7 +561,14 @@ export class Manager {
         return {};
       case "session.configure": {
         const { sessionId, type: _, ...change } = command;
-        await this.session(sessionId).configure(change);
+        const s = this.session(sessionId);
+        await s.configure(change);
+        // The manager's own settings follow, so a new start doesn't undo the change.
+        if (s === this.caretaker() && (change.model || change.effort)) {
+          this.cfg.manager = { ...this.cfg.manager!, ...(change.model ? { model: change.model } : {}), ...(change.effort ? { effort: change.effort } : {}) };
+          saveConfig(this.cfg);
+          this.infoChanged();
+        }
         return {};
       }
       case "session.rename":
@@ -386,8 +596,27 @@ export class Manager {
       case "permission.respond":
         this.session(command.sessionId).respond(command.requestId, command.allow, command.message, command.answers);
         return {};
+      case "refusal.answer":
+        await this.session(command.sessionId).answerRefusal(command.refusalId, command.allow);
+        return {};
+      case "session.lend": {
+        const s = this.session(command.sessionId);
+        s.lend(command.pid);
+        return { session: s.summary };
+      }
+      case "manager.set": {
+        const { type: _, ...change } = command;
+        return { manager: await this.setManager(change) };
+      }
+      case "manager.restart":
+        if (!this.caretaker()) throw new Error("The manager is off");
+        await this.restartManager("someone asked for it", 1);
+        this.watcher.reset();
+        return { manager: this.managerStatus() };
       case "session.cleanup":
-        await this.cleanup(command.sessionId, command.deleteBranch ?? false);
+        // Closing the manager turns it off: otherwise it would be back in half a minute.
+        if (this.session(command.sessionId) === this.caretaker()) await this.setManager({ on: false });
+        else await this.cleanup(command.sessionId, command.deleteBranch ?? false);
         return {};
     }
   }
@@ -452,12 +681,15 @@ export class Manager {
     let branch: string;
     let worktreePath: string;
     let note: string | undefined;
-    if (cmd.inProjectFolder) {
+    // Without a repository there's nothing to branch from: the chat works in the folder itself.
+    const inProjectFolder = cmd.inProjectFolder || !isRepo(project.repoPath);
+    if (inProjectFolder) {
       worktreePath = project.repoPath;
       branch = await currentBranch(worktreePath);
     } else {
       branch = cmd.branch?.trim() || `harness/${slugify(firstLine, 32)}-${crypto.randomUUID().slice(0, 4)}`;
-      ({ dir: worktreePath, note } = await createWorktree(project, branch, cmd.base));
+      // A plain folder that has become a repository since has no base yet.
+      ({ dir: worktreePath, note } = await createWorktree(project, branch, cmd.base ?? (project.base || (await defaultBranch(project.repoPath)))));
     }
     const now = new Date().toISOString();
     const summary: SessionSummary = {
@@ -480,7 +712,7 @@ export class Manager {
       statusLine: note,
       permissionMode: cmd.permissionMode ?? project.permissionMode,
       model: cmd.model,
-      ...(cmd.inProjectFolder ? { inProjectFolder: true } : {}),
+      ...(inProjectFolder ? { inProjectFolder: true } : {}),
       ...(cmd.effort ? { effort: cmd.effort } : {}),
       ...(cmd.from ? { startedBy: cmd.from } : {}),
       ...(cmd.grantedTo?.length ? { grantedTo: cmd.grantedTo } : {}),
@@ -493,6 +725,8 @@ export class Manager {
 
   shutdown() {
     clearInterval(this.prPoll);
+    clearInterval(this.watching);
+    clearInterval(this.guarding);
     this.peers?.stop();
     for (const s of this.sessions.values()) if (s.running) s.stop();
     writeJson(paths.sessions, [...this.sessions.values()].map((s) => s.summary));

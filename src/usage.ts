@@ -4,7 +4,7 @@
 // Plan usage comes from Claude Code's /usage data (an experimental SDK call). When that fails, the rate-limit
 // events Claude Code sends during turns still say how full each window is.
 import type { SDKControlGetUsageResponse, SDKRateLimitInfo, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
-import type { CommandInfo, Usage, UsageWindow } from "@harness/protocol";
+import type { CommandInfo, Usage, UsageWindow } from "./protocol";
 
 /**
  * Claude Code's commands, each marked as its own (/compact, /clear, …) or a skill (the developer's, the

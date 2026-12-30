@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { Command, SessionSummary } from "@harness/protocol";
+import type { Command, SessionSummary } from "./protocol";
 
 process.env.HARNESS_HOME ??= mkdtempSync(join(tmpdir(), "harness-mcp-"));
 const { accessHandler, chatServers, hashKey, isTailnet, serverName, syncAccess } = await import("./access");
@@ -13,6 +13,7 @@ const { mcpRespond, Replies } = await import("./mcp");
 const machineKey = "m".repeat(64);
 const guestKey = "g".repeat(64);
 const robinKey = "j".repeat(64);
+const fullKey = "f".repeat(64);
 // Robin's folder: one project inside it, one repository that isn't a project yet.
 const acme = mkdtempSync(join(tmpdir(), "acme-"));
 for (const r of ["web", "spare"]) mkdirSync(join(acme, r, ".git"), { recursive: true });
@@ -26,6 +27,7 @@ syncAccess({
   keys: [
     { id: "kim", name: "Kim", hash: hashKey(guestKey), caps: ["see", "ask"] },
     { id: "robin", name: "Robin", hash: hashKey(robinKey), caps: ["see", "ask", "read", "change", "close", "manage"], chats: ["5eed0000-manager"], folders: [acme] },
+    { id: "full", name: "JaSON", hash: hashKey(fullKey), caps: ["see", "ask", "read", "start", "change", "close", "any_mode"] },
   ],
   spawnDefaults: { permissionMode: "auto", effort: "high" },
 });
@@ -229,4 +231,42 @@ test("add_project takes repositories only inside the key's folders", async () =>
   // Kim has no manage: no add_project.
   const kim = await connect({ authorization: `Bearer ${guestKey}` });
   expect((await kim.listTools()).tools.map((t) => t.name)).not.toContain("add_project");
+});
+
+test("the machine's manager is for the machine's chats and keys that may do everything", async () => {
+  const caretaker = { ...chat, id: "ca4e7a4e-0000-0000-0000-000000000000", title: "Manager", project: "manager", links: [], manager: true, refused: [{ id: "r1", at: "", toolName: "Bash", input: { command: "rm -rf /srv/old" } }] } as SessionSummary;
+  const off = await connect({ authorization: `Bearer ${fullKey}` });
+  expect(off.getInstructions()).not.toContain("manager");
+  const none = await off.callTool({ name: "send_message", arguments: { chat: "manager", message: "Install ripgrep" } });
+  expect(text(none)).toContain("has no manager");
+
+  sessions.push(caretaker);
+  try {
+    const full = await connect({ authorization: `Bearer ${fullKey}` });
+    expect(full.getInstructions()).toContain('with chat "manager" to have software installed');
+    const list = text(await full.callTool({ name: "list_chats", arguments: {} }));
+    expect(list).toContain("this machine's manager");
+    expect(list).toContain("1 step(s) refused");
+    void full.callTool({ name: "send_message", arguments: { chat: "manager", message: "Install ripgrep", wait_seconds: 0 } });
+    for (let i = 0; i < 50 && sent.at(-1)?.sessionId !== caretaker.id; i++) await Bun.sleep(5);
+    expect(sent.at(-1)!.sessionId).toBe(caretaker.id);
+    expect(sent.at(-1)!.text).toContain("Install ripgrep");
+    // It can't be closed from outside.
+    const closed = await full.callTool({ name: "close_chat", arguments: { chat: "manager" } });
+    expect(closed.isError).toBe(true);
+
+    for (const key of [guestKey, robinKey]) {
+      const other = await connect({ authorization: `Bearer ${key}` });
+      expect(text(await other.callTool({ name: "list_chats", arguments: {} }))).not.toContain("this machine's manager");
+      const refused = await other.callTool({ name: "send_message", arguments: { chat: "manager", message: "hi" } });
+      expect(refused.isError).toBe(true);
+      const byId = await other.callTool({ name: "send_message", arguments: { chat: caretaker.id, message: "hi" } });
+      expect(byId.isError).toBe(true);
+    }
+
+    const inside = await connect({ authorization: `Bearer ${machineKey}`, "x-vovka-chat": chat.id, "x-vovka-title": "Planning", "x-vovka-machine": "Sam%27s%20Mac", "x-vovka-project": "app" });
+    expect(text(await inside.callTool({ name: "list_chats", arguments: {} }))).toContain("this machine's manager");
+  } finally {
+    sessions.splice(sessions.indexOf(caretaker), 1);
+  }
 });

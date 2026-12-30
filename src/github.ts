@@ -1,5 +1,5 @@
 // PR status for PR links, via the machine's own `gh` login.
-import type { PrStatus, PrSummary, StackSummary } from "@harness/protocol";
+import type { PrStatus, PrSummary, StackSummary } from "./protocol";
 
 const PR_URL = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)/;
 

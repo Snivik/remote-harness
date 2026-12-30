@@ -1,5 +1,5 @@
-// Wire protocol between the worker and the desktop client (mirrored in Rust in apps/client/src/protocol.rs).
-// Frames are newline-delimited JSON on the worker socket. See docs/SPEC.md.
+// Wire protocol between the worker and whatever attaches to its socket: the command line, or an app such as Vovka
+// (which mirrors it in Rust). Frames are newline-delimited JSON. See docs/SPEC.md.
 import { z } from "zod";
 
 // ---------------------------------------------------------------- sidebar model
@@ -228,13 +228,31 @@ export interface SessionSummary {
   grantedTo?: string[];
   /** A retro: a chat that reviews the finished chat `of` (titled `title`). It has no worktree of its own. */
   retro?: { of: string; title: string };
+  /** The machine's manager: a chat that's always on, for the machine itself rather than a project. */
+  manager?: boolean;
+  /** Its page on claude.ai, while it's in the Claude app too. */
+  phoneUrl?: string;
+  /** Steps Claude's permission check refused, newest last, that a person may still allow (`refusal.answer`). */
+  refused?: Refusal[];
   /** What the chat has cost so far at API prices, by Claude Code's estimate. */
   costUsd?: number;
 }
 
+/** A step auto mode's check refused: what Claude wanted to do, and why it was refused. */
+export interface Refusal {
+  id: string;
+  at: string;
+  toolName: string;
+  /** As Claude gave it; long texts are cut. */
+  input: Record<string, unknown>;
+  reason?: string;
+}
+
 export interface ProjectInfo {
   name: string;
+  /** Its folder: usually a git repository, whose chats work in worktrees; in a plain folder they work right there. */
   repoPath: string;
+  /** The branch new chats start from; "" for a plain folder. */
   base: string;
   permissionMode: PermissionMode;
   /** The Linear workspace its tickets live in, learned from Linear links; lets bare ids like ENG-12 link. */
@@ -294,6 +312,24 @@ export interface ClaudeStatus {
   subscription?: string;
 }
 
+/** How the machine's manager chat runs (see `SessionSummary.manager`). */
+export const ManagerSettings = z.object({
+  on: z.boolean(),
+  model: z.string().min(1),
+  effort: EffortLevel,
+  /** Where it starts: the user's home unless said otherwise. */
+  folder: z.string().min(1),
+  /** Silent for this long when it should be answering, it's restarted. */
+  deadlineMinutes: z.number().min(1).max(24 * 60),
+});
+export type ManagerSettings = z.infer<typeof ManagerSettings>;
+
+/** The settings, the manager's chat while it's on, and the last times it had to be restarted, newest last. */
+export interface ManagerStatus extends ManagerSettings {
+  chat?: string;
+  restarts: { at: string; why: string }[];
+}
+
 export interface WorkerInfo {
   id: string;
   name: string;
@@ -311,8 +347,19 @@ export interface WorkerInfo {
   updates?: ClientUpdate[];
   /** Where this machine's MCP listens on the tailnet (for other machines' chats and keys); absent while it isn't. */
   peer?: PeerAddress;
+  /** The machine's manager chat; absent on workers that can't have one. */
+  manager?: ManagerStatus;
+  /** Whether the chats are also in the Claude app (`phone.set`), and why not when that failed. */
+  phone?: PhoneStatus;
   /** The public tunnel to this machine's MCP; empty while there's none, absent on workers that can't open one. */
   tunnel?: Tunnel;
+}
+
+/** Claude Code's Remote Control for every running chat: read, write to and approve from the Claude app or claude.ai/code. */
+export interface PhoneStatus {
+  on: boolean;
+  /** What Claude Code said the last time a chat couldn't be put there. */
+  problem?: string;
 }
 
 /** A machine's MCP on the internet, through Tailscale Funnel: its whole address, /mcp included. */
@@ -373,6 +420,8 @@ export const Command = z.discriminatedUnion("type", [
     repoPath: z.string().min(1),
     base: z.string().optional(),
     permissionMode: PermissionMode.optional(),
+    /** A folder that isn't a git repository is fine too (made if missing). */
+    plain: z.boolean().optional(),
   }),
   z.object({ type: z.literal("projects.remove"), name: z.string() }),
   /** Find git repositories under `root` (default: home), to offer as projects. */
@@ -444,6 +493,8 @@ export const Command = z.discriminatedUnion("type", [
    * Tailscale keeps it across restarts. Answers the `Tunnel`; `WorkerInfo.tunnel` follows.
    */
   z.object({ type: z.literal("tunnel.set"), on: z.boolean() }),
+  /** Put every running chat in the Claude app too, or take them out. Answers `{ phone }`, the `PhoneStatus`. */
+  z.object({ type: z.literal("phone.set"), on: z.boolean() }),
   /** Stop the current turn and send this queued message next. */
   z.object({ type: z.literal("session.sendNow"), sessionId: z.string(), messageId: z.string() }),
   /**
@@ -512,6 +563,20 @@ export const Command = z.discriminatedUnion("type", [
     /** For AskUserQuestion: question text → the chosen label(s), comma-separated, or what the user typed. */
     answers: z.record(z.string(), z.string()).optional(),
   }),
+  /**
+   * A person's answer to a refused step (`SessionSummary.refused`): allow it, once and exactly as it was (the chat is
+   * told to do it now), or leave it refused. Not for agents: the MCP has no way to send it.
+   */
+  z.object({ type: z.literal("refusal.answer"), sessionId: z.string(), refusalId: z.string(), allow: z.boolean() }),
+  /**
+   * Hand the chat to a Claude Code in someone's terminal (process `pid`), and take it back when that ends: only one
+   * may have a conversation open. Its messages wait meanwhile. Answers `{ session }`.
+   */
+  z.object({ type: z.literal("session.lend"), sessionId: z.string(), pid: z.number().int().positive() }),
+  /** Change the machine's manager; what's left out stays. Answers `{ manager }`, the `ManagerStatus`. */
+  z.object({ type: z.literal("manager.set"), ...ManagerSettings.partial().shape }),
+  /** Stop the manager's Claude Code, with everything it started, and start it again. Answers `{ manager }`. */
+  z.object({ type: z.literal("manager.restart") }),
 ]);
 export type Command = z.infer<typeof Command>;
 

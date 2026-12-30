@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { LoggedMessage } from "@harness/protocol";
+import type { LoggedMessage } from "./protocol";
 import { paths } from "./config";
 
 /**
@@ -50,5 +50,5 @@ export class EventLog {
  */
 export function worthLogging(message: unknown): boolean {
   const m = message as { type?: unknown; subtype?: unknown } | null;
-  return !(m?.type === "system" && m.subtype === "commands_changed");
+  return !(m?.type === "system" && (m.subtype === "commands_changed" || m.subtype === "bridge_state"));
 }

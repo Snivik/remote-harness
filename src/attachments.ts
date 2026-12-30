@@ -1,7 +1,7 @@
 // Files sent with a message. Images go to Claude as images and PDFs as documents; a text file goes in inline;
 // anything else is saved in a temporary folder and Claude is told where. Nothing is kept beyond that folder,
 // which the system clears.
-import type { Attachment } from "@harness/protocol";
+import type { Attachment } from "./protocol";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

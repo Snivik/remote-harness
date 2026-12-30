@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { PrStatus } from "@harness/protocol";
+import type { PrStatus } from "./protocol";
 import { stackSummary } from "./github";
 
 const pr = (over: Partial<PrStatus>): PrStatus => ({ number: 1, state: "open", checks: "passing", mergeable: "mergeable", summary: "ready", checkedAt: "", ...over });

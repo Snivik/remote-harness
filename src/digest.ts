@@ -1,6 +1,6 @@
 // A chat's transcript as plain text, for another chat to read (`read_chat`): who said what, Claude's replies,
 // and the tools it used, by name. Thinking, tool output and bookkeeping are left out.
-import type { LoggedMessage, Sender } from "@harness/protocol";
+import type { LoggedMessage, Sender } from "./protocol";
 
 type Block = { type?: string; text?: string; name?: string; input?: Record<string, unknown> };
 

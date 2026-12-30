@@ -1,9 +1,9 @@
 // A public address for this machine's MCP, through Tailscale Funnel: for agents that aren't on the tailnet. The
 // tunnel lives in Tailscale (`funnel --bg`), so it outlives the worker and a reboot; what Tailscale says is the
 // truth, a tunnel started by hand included, and nothing is kept here.
-import type { Tunnel } from "@harness/protocol";
-import { existsSync } from "node:fs";
+import type { Tunnel } from "./protocol";
 import { MCP_PORT } from "./access";
+import { tailscale } from "./tailscale";
 
 /** The ports Tailscale lets Funnel use. */
 const FUNNEL_PORTS = [443, 8443, 10000];
@@ -60,12 +60,6 @@ export function tunnelPort(config: ServeConfig): number | undefined {
     const webs = Object.entries(config.Web ?? {}).filter(([h]) => h.endsWith(`:${port}`));
     return webs.length > 0 && webs.every(([h, w]) => config.AllowFunnel?.[h] && !w.Handlers?.["/mcp"]);
   });
-}
-
-/** Tailscale's command: on the PATH, or inside the Mac app. */
-function tailscale(): string | undefined {
-  const app = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
-  return process.env.HARNESS_TAILSCALE ?? Bun.which("tailscale") ?? (existsSync(app) ? app : undefined);
 }
 
 /** Where Tailscale sends you to allow Funnel for the tailnet; it prints this and waits, so we stop there. */

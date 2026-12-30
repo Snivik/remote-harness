@@ -7,9 +7,11 @@ import {
   type SDKMessage,
   type SDKRateLimitInfo,
   type SDKUserMessage,
+  type Settings,
   type SettingSource,
   type SlashCommand,
 } from "@anthropic-ai/claude-agent-sdk";
+import { createHash } from "node:crypto";
 import type {
   Attachment,
   CommandInfo,
@@ -22,18 +24,21 @@ import type {
   Phase,
   PermissionMode,
   PermissionRequest,
+  Refusal,
   Sender,
   SessionSummary,
   Ticket,
   WorkerEvent,
-} from "@harness/protocol";
+} from "./protocol";
 import { chatInstructions, fromSender } from "./mcp";
 import type { McpHttpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import { EventLog, worthLogging } from "./eventlog";
 import { prNumber, prUrlIn, stackSummary } from "./github";
 import { RETRO_TOOL_NAMES } from "./retro";
-import { HARNESS_INSTRUCTIONS, HARNESS_TOOL_NAMES, PROJECT_FOLDER_INSTRUCTIONS, harnessServer, type NewLink } from "./tools";
+import { HARNESS_TOOL_NAMES, harnessServer, sessionInstructions, type NewLink } from "./tools";
 import { currentBranch } from "./git";
+import { startClaude } from "./processes";
+import { isRepo } from "./scan";
 import { toCommands } from "./usage";
 import { attachmentBlocks, type ContentBlock } from "./attachments";
 
@@ -65,7 +70,7 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
 }
 
 /** HARNESS_CLAUDE_PATH, else `claude` on PATH or in the native installer's location; else the SDK's bundled copy. */
-export const CLAUDE_PATH =
+export const claudePath = (): string | undefined =>
   process.env.HARNESS_CLAUDE_PATH ||
   Bun.which("claude") ||
   [`${process.env.HOME}/.local/bin/claude`, `${process.env.HOME}/.claude/local/claude`].find((p) => Bun.file(p).size > 0) ||
@@ -84,13 +89,14 @@ const modelOption = (m: Awaited<ReturnType<Query["supportedModels"]>>[number]): 
  */
 export async function handshake<T>(cwd: string, settingSources: SettingSource[], ask: (q: Query) => Promise<T>, timeoutMs = 30_000): Promise<T> {
   const input = new InputQueue();
+  const claude = claudePath();
   const q = query({
     prompt: input,
     options: {
       cwd,
       settingSources,
       stderr: () => {},
-      ...(CLAUDE_PATH ? { pathToClaudeCodeExecutable: CLAUDE_PATH } : {}),
+      ...(claude ? { pathToClaudeCodeExecutable: claude } : {}),
     },
   });
   const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out")), timeoutMs));
@@ -130,6 +136,25 @@ type Emit = (event: WorkerEvent) => void;
 
 const firstLine = (text: string | undefined) => text?.split("\n")[0]?.trim().slice(0, 160) ?? "";
 
+/** Refused steps kept for a person to look at. */
+const REFUSED_MAX = 5;
+
+/** Whether two calls do the same thing: for a command, what it runs (Claude words its description anew each time). */
+export function callKey(tool: string, input: unknown): string {
+  const i = (input ?? {}) as Record<string, unknown>;
+  const what = tool === "Bash" ? { command: i.command, unsandboxed: i.dangerouslyDisableSandbox === true } : i;
+  const sorted = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => [k, sorted(x)])) : v;
+  return createHash("sha256").update(`${tool}\0${JSON.stringify(sorted(what))}`).digest("hex");
+}
+
+/** Its commands and agents once its Claude Code is gone: none of them runs any more. */
+export const endedSubagents = (list: SessionSummary["subagents"]) => list.map((s) => (s.status === "running" ? { ...s, status: "stopped" as const } : s));
+
+/** An input as the app gets it with every change of the chat: very long texts (a file being written) are cut, and say so. */
+const brief = (v: unknown): unknown =>
+  typeof v === "string" ? (v.length > 8000 ? `${v.slice(0, 8000)}… (${v.length - 8000} more characters)` : v) : Array.isArray(v) ? v.slice(0, 50).map(brief) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, brief(x)])) : v;
+
 export interface SessionHooks {
   emit: Emit;
   /** The summary changed: save it. */
@@ -146,10 +171,16 @@ export interface SessionHooks {
   linear?: { workspace(): string | undefined; learn(workspace: string): void };
   /** Claude Code said how full a plan rate-limit window is (the login's, shared by every session). */
   rateLimit?: (info: SDKRateLimitInfo) => void;
-  /** The Vovka MCP servers this chat reaches the developer's chats through, one per machine. */
+  /** The MCP servers this chat reaches the other chats through, one per machine. */
   mcp?: (chat: { id: string; title: string; project: string }) => { servers: Record<string, McpHttpServerConfig>; machines: { server: string; name: string; here: boolean }[] };
   /** Answer message `id` from a key (the `reply` tool); an error when it wasn't to this chat. */
   reply?: (chat: string, id: string, message: string) => string | undefined;
+  /** The turn that key message `replyId` started is over: Claude's last words, or what went wrong. */
+  turnEnded?: (replyId: string, end: { text: string; failed: boolean }) => void;
+  /** For the machine's manager: what it's told on top of the usual, its own tools, and what it may do unasked. */
+  manager?: { brief(): string; server(): McpSdkServerConfigWithInstance; allowed: string[]; settings(): Settings };
+  /** Whether running chats are in the Claude app too; `failed` hears why one couldn't be, or that it could. */
+  phone?: { on(): boolean; failed(why: string | undefined): void };
 }
 
 export class Session {
@@ -158,6 +189,23 @@ export class Session {
   private q?: Query;
   /** A turn is in progress: from a message going in until its result comes back. Messages sent meanwhile queue. */
   private busy = false;
+  /** The message from a key that started the current turn. */
+  private answering?: string;
+  /** Who wrote the message that started the current turn, and whether it's one that goes on after a restart. */
+  private turn?: { from?: Sender; revived: boolean };
+  /** When anything last came from Claude, or went to it. */
+  private heard = Date.now();
+  /** Its Claude Code's process, while it runs. */
+  pid?: number;
+  /** Not to be started or written to right now: a Claude Code in someone's terminal has the conversation (`lend`), or it's being restarted. Messages wait. */
+  private away?: "terminal" | "restarting";
+  /** Refused steps by what they do, and the ones a person has allowed since: each once. */
+  private refusals = new Map<string, string>();
+  private allowed = new Set<string>();
+  /** Refused steps a person has written since: tried again, they're asked about rather than refused once more. */
+  private askAgain = new Set<string>();
+  /** What went to Claude and hasn't come up as a prompt yet: any other prompt was written elsewhere. */
+  private sent: string[] = [];
   /** The phase before the current turn, to tell a turn that wrapped up finished work (merged, cleanup) from any other. */
   private phaseBeforeTurn?: Phase;
   private permissions = new Map<string, { request: PermissionRequest; resolve: (allow: boolean, message?: string, answers?: Record<string, string>) => void }>();
@@ -177,6 +225,7 @@ export class Session {
     this.emit = hooks.emit;
     this.changed = hooks.changed;
     this.log = new EventLog(summary.id);
+    for (const r of summary.refused ?? []) this.refusals.set(callKey(r.toolName, r.input), r.id);
     if (!summary.ticket) {
       const m = summary.branch.match(TICKET_IN_BRANCH);
       if (m?.[1]) summary.ticket = { id: m[1].toUpperCase() };
@@ -212,6 +261,28 @@ export class Session {
     return this.q !== undefined;
   }
 
+  /** What the watcher goes by (watcher.ts). */
+  vitals() {
+    return {
+      running: this.running,
+      busy: this.busy,
+      waiting: this.permissions.size > 0 || this.away !== undefined,
+      heard: this.heard,
+      check: async () => void (await this.q?.mcpServerStatus()),
+    };
+  }
+
+  /** Claude is up with nothing to do: no turn, nothing left running or asked. Its memory can go; the chat resumes. */
+  idleSince(): number | undefined {
+    const free = this.running && !this.busy && !this.away && !this.permissions.size && !this.summary.queued?.length && !this.summary.manager;
+    return free && !this.summary.subagents.some((a) => a.status === "running") ? this.heard : undefined;
+  }
+
+  /** Say something in the chat that's from the harness. */
+  note(text: string) {
+    this.record({ type: "harness.note", text });
+  }
+
   pendingPermissions(): PermissionRequest[] {
     return [...this.permissions.values()].map((p) => p.request);
   }
@@ -222,8 +293,8 @@ export class Session {
    */
   async send(text: string, now = false, prompt?: string, attachments: Attachment[] = [], from?: Sender): Promise<string | undefined> {
     // Claude gets another chat's (or a key's) message with who sent it and how to answer; the transcript shows the text.
-    if (from && !prompt) prompt = fromSender(from, text);
-    if (!this.busy) {
+    if (from && !prompt) prompt = fromSender(from, text, !!this.summary.manager);
+    if (!this.busy && !this.away) {
       this.dispatch(text, prompt, attachments, from);
       return undefined;
     }
@@ -250,7 +321,7 @@ export class Session {
     if (!message) throw new Error("That message isn't queued any more");
     this.update({ queued: [message, ...queued.filter((m) => m.id !== messageId)] });
     if (this.busy) await this.interrupt();
-    else this.sendNext();
+    else if (!this.away) this.sendNext();
   }
 
   unqueue(messageId: string) {
@@ -265,19 +336,75 @@ export class Session {
    * The message goes in now: (re)start Claude if needed, and flip the status to working. Attachments go in as
    * content blocks before the text; the transcript records images in full and other files by name.
    */
-  private dispatch(text: string, prompt = text, attachments: Attachment[] = [], from?: Sender) {
+  private dispatch(text: string, prompt = text, attachments: Attachment[] = [], from?: Sender, revived = false) {
     const files = attachments.length ? attachmentBlocks(this.summary.id, attachments) : undefined;
     const shown: string | ContentBlock[] = files ? [...files.shown, { type: "text", text }] : text;
     const sent: string | ContentBlock[] = files ? [...files.sent, { type: "text", text: prompt || "(See the attached files.)" }] : prompt;
     this.record({ type: "user", message: { role: "user", content: shown }, harness: true, ...(from ? { from } : {}) });
     // A ticket another chat mentions is theirs, not this chat's.
     if (!from) this.noticeTicket(text, true);
+    if (!from && !revived) this.personSpoke();
     if (!this.q) this.start();
+    // From here on there's a conversation on disk to come back to.
+    this.summary.startedOnce = true;
+    this.heard = Date.now();
+    this.turn = { from, revived };
+    this.sent.push(typeof sent === "string" ? sent : prompt || "(See the attached files.)");
     this.input!.push({ type: "user", message: { role: "user", content: sent as SDKUserMessage["message"]["content"] }, parent_tool_use_id: null });
     if (this.summary.phase !== "working") this.phaseBeforeTurn = this.summary.phase;
     this.busy = true;
+    this.answering = from?.replyId;
     // Whatever Claude last reported (blocked on a question, idle, done) no longer holds once you've answered.
     this.update({ state: "running", phase: "working", phaseSource: "inferred", statusLine: undefined });
+  }
+
+  /** A tool is about to run. A step that was refused runs once when a person allowed it, and asks them after they wrote. */
+  private beforeTool(tool: string, input: unknown) {
+    const key = callKey(tool, input);
+    const decide = (permissionDecision: "allow" | "ask", permissionDecisionReason: string) => ({ hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision, permissionDecisionReason } });
+    if (this.allowed.delete(key)) return decide("allow", "The owner allowed this step");
+    const refusal = this.refusals.get(key);
+    if (!this.askAgain.delete(key) || !refusal) return {};
+    this.dropRefusal(refusal); // the prompt takes its place
+    return decide("ask", "Claude's permission check refused this before you wrote");
+  }
+
+  /** A person wrote: if it's about a step that was refused, trying it again asks them, instead of being refused again. */
+  private personSpoke() {
+    for (const key of this.refusals.keys()) this.askAgain.add(key);
+  }
+
+  /** A prompt Claude Code is about to take: one that didn't go through here was typed in the Claude app. */
+  private promptTaken(prompt: string, source?: string) {
+    const i = this.sent.findIndex((s) => s.trim() === prompt.trim() || prompt.includes(s.trim()));
+    if (i >= 0) return void this.sent.splice(i, 1);
+    // Claude Code's own: a background task reporting back, a timer.
+    if (!this.hooks.phone?.on() || (source && source !== "user" && source !== "sdk") || /^\s*<(task|system)-/.test(prompt)) return;
+    this.record({ type: "user", message: { role: "user", content: prompt }, harness: true });
+    this.noticeTicket(prompt, true);
+    this.personSpoke();
+    this.heard = Date.now();
+    this.summary.startedOnce = true;
+    if (!this.busy) this.turn = { revived: false };
+    this.busy = true;
+    if (this.summary.phase !== "working") this.phaseBeforeTurn = this.summary.phase;
+    this.update({ state: "running", phase: "working", phaseSource: "inferred", statusLine: undefined });
+  }
+
+  /** Put the running chat in the Claude app and on claude.ai/code, or take it out (Claude Code's Remote Control). */
+  async setPhone(on: boolean) {
+    const q = this.q as (Query & { enableRemoteControl?(on: boolean, name?: string): Promise<{ session_url?: string } | undefined> }) | undefined;
+    if (!q) return;
+    try {
+      // Not in the SDK's types, but what the editors and the desktop app use.
+      if (!q.enableRemoteControl) throw new Error("This version of the harness's Claude library can't do that");
+      const answer = await q.enableRemoteControl(on, this.summary.title);
+      if (this.q !== q) return;
+      this.update({ phoneUrl: on ? answer?.session_url : undefined });
+      if (on) this.hooks.phone?.failed(undefined);
+    } catch (e) {
+      if (this.q === q && on) this.hooks.phone?.failed(String((e as Error).message ?? e));
+    }
   }
 
   /** The work is finished: every PR merged, or the turn started from finished work (needs cleanup, done). */
@@ -285,6 +412,13 @@ export class Session {
     const prs = this.summary.links.filter((l) => l.pr).map((l) => l.pr!);
     if (prs.length && prs.every((p) => p.state === "merged")) return true;
     return this.phaseBeforeTurn === "needs_cleanup" || this.phaseBeforeTurn === "done";
+  }
+
+  /** Tell whoever's message started the turn that it's over. */
+  private endTurn(text: string, failed: boolean) {
+    const id = this.answering;
+    this.answering = undefined;
+    if (id) this.hooks.turnEnded?.(id, { text: text.trim(), failed });
   }
 
   /** The turn ended: send the next queued message, if any. */
@@ -320,7 +454,99 @@ export class Session {
     if (this.q) void this.refreshContext(this.q); // a different model can have a different window
   }
 
-  stop() {
+  /** Start its Claude Code without a message: it's there, and costs nothing, until someone writes. */
+  wake() {
+    if (this.q || this.away) return;
+    this.start();
+    this.update({ state: "idle" });
+  }
+
+  /**
+   * Its Claude Code stopped answering: start another on the same conversation, once `cleared` has ended what's left
+   * of this one. What it was in the middle of goes on, once; if that hangs again, whoever asked hears that it failed.
+   */
+  async revive(note: string, cleared: () => Promise<void>) {
+    const turn = this.busy ? this.turn : undefined;
+    const again = turn && !turn.revived;
+    if (again) this.answering = undefined;
+    this.away = "restarting";
+    this.stop(note);
+    try {
+      await cleared();
+    } finally {
+      this.away = undefined;
+    }
+    this.record({ type: "harness.note", text: note });
+    if (!again) {
+      this.wake();
+      return this.sendNext();
+    }
+    const id = turn.from?.replyId;
+    this.dispatch(
+      "(Restarted: carrying on with what it was doing.)",
+      `You stopped responding in the middle of a turn, so this machine's watcher restarted you. This note is from it, not from a person. Look at how things stand before you go on: the last command may have finished, stopped halfway or hung. Then finish what you were asked, in another way if the last step is what hung${id ? `, and answer with the harness \`reply\` tool (id "${id}")` : ""}.`,
+      [],
+      turn.from,
+      true,
+    );
+  }
+
+  /**
+   * Hand the conversation to a Claude Code in someone's terminal, process `pid`: two at once would lose each other's
+   * messages. What's sent meanwhile waits; when that process ends the chat is back, and carries on with it.
+   */
+  lend(pid: number) {
+    if (this.away) throw new Error(this.away === "terminal" ? "It's open in a terminal already" : "It's being restarted: try again in a moment");
+    if (!this.summary.startedOnce) throw new Error("Nothing has been said in it yet");
+    this.stop("The owner opened the chat in a terminal.");
+    this.away = "terminal";
+    this.update({ statusLine: "Open in a terminal on the machine" });
+    const timer = setInterval(() => {
+      try {
+        process.kill(pid, 0);
+        return;
+      } catch {
+        clearInterval(timer);
+      }
+      this.away = undefined;
+      this.record({ type: "harness.note", text: "This chat was open in a terminal: what was said there isn't shown here, but Claude remembers it." });
+      this.update({ statusLine: undefined });
+      this.sendNext();
+    }, 1000);
+  }
+
+  /** A person's answer to a refused step: allow it once, exactly as it was, and tell Claude to do it now. */
+  async answerRefusal(id: string, allow: boolean) {
+    const refused = this.summary.refused?.find((r) => r.id === id);
+    if (!refused) throw new Error("That step isn't waiting any more");
+    const key = [...this.refusals].find(([, r]) => r === id)?.[0] ?? callKey(refused.toolName, refused.input);
+    this.dropRefusal(id);
+    if (!allow) return;
+    this.allowed.add(key);
+    const command = refused.input.command;
+    // Said in the person's own words, naming the very step: the permission check takes that as their approval too.
+    const step = refused.toolName === "Bash" && typeof command === "string" ? `run this command:\n\`\`\`\n${command}\n\`\`\`` : `use ${refused.toolName} with:\n\`\`\`\n${JSON.stringify(refused.input, null, 2)}\n\`\`\``;
+    await this.send(`I allow the step that was refused. Go ahead and ${step}\nExactly as it was, and this once.`);
+  }
+
+  private dropRefusal(id: string) {
+    for (const [key, r] of this.refusals) if (r === id) this.refusals.delete(key);
+    const refused = (this.summary.refused ?? []).filter((r) => r.id !== id);
+    this.update({ refused: refused.length ? refused : undefined });
+  }
+
+  /** Auto mode's check refused a step: keep it, for a person to allow. */
+  private noteRefusal(tool: string, input: unknown, reason: string | undefined) {
+    const key = callKey(tool, input);
+    const known = this.refusals.get(key);
+    const refusal: Refusal = { id: crypto.randomUUID().slice(0, 8), at: new Date().toISOString(), toolName: tool, input: brief(input ?? {}) as Record<string, unknown>, ...(reason ? { reason: reason.slice(0, 1000) } : {}) };
+    this.refusals.set(key, refusal.id);
+    const refused = [...(this.summary.refused ?? []).filter((r) => r.id !== known), refusal].slice(-REFUSED_MAX);
+    this.update({ refused });
+  }
+
+  /** End the chat's Claude Code; `why` is what someone waiting for its answer hears. */
+  stop(why = "The chat was stopped.") {
     for (const [id, p] of this.permissions) {
       p.resolve(false, "Session stopped");
       this.permissions.delete(id);
@@ -330,7 +556,15 @@ export class Session {
     this.q = undefined;
     this.input = undefined;
     this.busy = false;
-    this.update({ state: "stopped", pendingPermissions: 0, ...(this.summary.phase === "working" ? { phase: "idle" as const } : {}) });
+    this.pid = undefined;
+    this.endTurn(why, true);
+    this.update({ state: "stopped", pendingPermissions: 0, ...this.ended(), ...(this.summary.phase === "working" ? { phase: "idle" as const } : {}) });
+  }
+
+  /** What goes with its Claude Code: the commands and agents it had running, and its place in the Claude app. */
+  private ended(): Partial<SessionSummary> {
+    this.sent = [];
+    return { phoneUrl: undefined, subagents: endedSubagents(this.summary.subagents) };
   }
 
   respond(requestId: string, allow: boolean, message?: string, answers?: Record<string, string>) {
@@ -340,6 +574,7 @@ export class Session {
   }
 
   private start() {
+    if (this.away === "terminal") throw new Error("It's open in a terminal on the machine");
     const isNew = !this.summary.startedOnce;
     this.input = new InputQueue();
     const sink = {
@@ -356,13 +591,14 @@ export class Session {
     };
     const retro = this.hooks.retro;
     const memory = this.hooks.memoryPrompt?.() ?? "";
-    const vovka = retro ? undefined : this.hooks.mcp?.({ id: this.summary.id, title: this.summary.title, project: this.summary.project });
-    const own = [HARNESS_INSTRUCTIONS, this.summary.inProjectFolder ? PROJECT_FOLDER_INSTRUCTIONS : "", vovka ? chatInstructions(vovka.machines) : ""]
+    const mcp = retro ? undefined : this.hooks.mcp?.({ id: this.summary.id, title: this.summary.title, project: this.summary.project });
+    const manager = this.hooks.manager;
+    const own = [manager ? manager.brief() : "", sessionInstructions(!!this.summary.inProjectFolder, isRepo(this.summary.worktreePath)), mcp ? chatInstructions(mcp.machines, !!manager) : ""]
       .filter(Boolean)
       .join("\n\n");
     const append = retro ? retro.brief() : memory ? `${own}\n\n${memory}` : own;
-    // The harness's own tools, and every tool of the Vovka MCP servers (by server name).
-    const ownTools = retro ? RETRO_TOOL_NAMES : [...HARNESS_TOOL_NAMES, ...Object.keys(vovka?.servers ?? {}).map((s) => `mcp__${s}`)];
+    // The harness's own tools, and every tool of the machines' MCP servers (by server name).
+    const ownTools = retro ? RETRO_TOOL_NAMES : [...HARNESS_TOOL_NAMES, ...Object.keys(mcp?.servers ?? {}).map((s) => `mcp__${s}`)];
     // `mcp__<server>` stands for every tool of that server.
     const isOwn = (name: string) => ownTools.some((t) => name === t || name.startsWith(`${t}__`));
     // Claude Code doesn't say which effort a turn runs at, except to hooks: note it from them.
@@ -371,6 +607,17 @@ export class Session {
       if (level && !(input as { agent_id?: string }).agent_id && level !== this.summary.activeEffort) this.update({ activeEffort: level });
       return {};
     };
+    const beforeTool = async (input: HookInput) => (input.hook_event_name === "PreToolUse" ? this.beforeTool(input.tool_name, input.tool_input) : {});
+    const promptTaken = async (input: HookInput) => {
+      if (input.hook_event_name === "UserPromptSubmit" && !(input as { agent_id?: string }).agent_id) this.promptTaken(input.prompt, input.source);
+      return {};
+    };
+    const refused = async (input: HookInput) => {
+      if (input.hook_event_name === "PermissionDenied") this.noteRefusal(input.tool_name, input.tool_input, input.reason);
+      return {};
+    };
+    const claude = claudePath();
+    this.heard = Date.now();
     this.q = query({
       prompt: this.input,
       options: {
@@ -380,26 +627,31 @@ export class Session {
         ...(this.summary.effort ? { effort: this.summary.effort } : {}),
         permissionMode: this.summary.permissionMode ?? "default",
         // Pre-approved, so modes that never ask ("don't ask") don't refuse the harness's own tools.
-        allowedTools: ownTools,
+        allowedTools: [...ownTools, ...(manager?.allowed ?? [])],
+        ...(manager ? { settings: manager.settings() } : {}),
         settingSources: ["user", "project", "local"],
         systemPrompt: { type: "preset", preset: "claude_code", append },
-        mcpServers: retro ? { retro: retro.server() } : { harness: harnessServer(sink), ...vovka?.servers },
+        mcpServers: retro ? { retro: retro.server() } : { harness: harnessServer(sink), ...(manager ? { machine: manager.server() } : {}), ...mcp?.servers },
         agentProgressSummaries: true,
-        hooks: { PreToolUse: [{ hooks: [noteEffort] }], Stop: [{ hooks: [noteEffort] }] },
+        hooks: { PreToolUse: [{ hooks: [noteEffort, beforeTool] }], PermissionDenied: [{ hooks: [refused] }], UserPromptSubmit: [{ hooks: [promptTaken] }], Stop: [{ hooks: [noteEffort] }] },
         canUseTool: async (toolName, input, { signal, title, decisionReason }) =>
           // The harness's own tools never need the user's approval.
           isOwn(toolName)
             ? { behavior: "allow", updatedInput: input }
             : this.askPermission(toolName, input, signal, title, decisionReason),
-        stderr: (line) => process.stderr.write(`[${this.summary.id.slice(0, 8)}] ${line}`),
+        spawnClaudeCodeProcess: (options) => {
+          const child = startClaude(options, this.summary.id, !!manager);
+          this.pid = child.pid;
+          return child;
+        },
         // Use the machine's own Claude Code when it has one (always true on installed workers).
         // 'argv' keeps the SDK compatible with Claude Code versions older than the one it bundles.
-        ...(CLAUDE_PATH ? { pathToClaudeCodeExecutable: CLAUDE_PATH, mcpServersDelivery: "argv" as const } : {}),
+        ...(claude ? { pathToClaudeCodeExecutable: claude, mcpServersDelivery: "argv" as const } : {}),
       },
     });
-    this.summary.startedOnce = true;
     void this.pump(this.q);
     const q = this.q;
+    if (this.hooks.phone?.on()) void this.setPhone(true);
     void q
       .supportedModels()
       .then((models) => this.hooks.models?.(models.map(modelOption)))
@@ -446,16 +698,20 @@ export class Session {
   }
 
   private async pump(q: Query) {
+    let error = "Claude stopped before finishing.";
     try {
       for await (const msg of q) this.onMessage(msg);
     } catch (err) {
+      error = String((err as Error).message ?? err);
       this.record({ type: "harness.error", error: String(err) });
     } finally {
       if (this.q === q) {
         this.q = undefined;
         this.input = undefined;
         this.busy = false;
-        this.update({ state: "stopped", ...(this.summary.phase === "working" ? { phase: "idle" as const } : {}) });
+        this.pid = undefined;
+        this.endTurn(error, true);
+        this.update({ state: "stopped", ...this.ended(), ...(this.summary.phase === "working" ? { phase: "idle" as const } : {}) });
         this.sendNext();
       }
     }
@@ -492,6 +748,7 @@ export class Session {
   }
 
   private onMessage(msg: SDKMessage) {
+    this.heard = Date.now();
     // Partial stream events are not requested; everything else the client draws goes into the log.
     if (worthLogging(msg)) this.record(msg);
     if (msg.type === "system") {
@@ -514,6 +771,15 @@ export class Session {
         case "compact_boundary":
           if (this.q) void this.refreshContext(this.q);
           return;
+        case "bridge_state" as never: {
+          // It was in the Claude app, and lost it for good.
+          const { state, detail } = msg as unknown as { state?: string; detail?: string };
+          if (state === "failed" && this.summary.phoneUrl) {
+            this.update({ phoneUrl: undefined });
+            this.hooks.phone?.failed(detail);
+          }
+          return;
+        }
         case "commands_changed":
           this.commands = msg.commands;
           return;
@@ -546,6 +812,8 @@ export class Session {
     }
     if (msg.type === "result") {
       this.busy = false;
+      this.sent = [];
+      this.endTurn("result" in msg ? msg.result : (msg.errors ?? []).join("\n"), msg.is_error);
       const patch: Partial<SessionSummary> = {};
       // The running total for the chat (a resumed session carries on from what it had).
       if (msg.total_cost_usd > 0) patch.costUsd = msg.total_cost_usd;
@@ -571,12 +839,29 @@ export class Session {
       this.inferPhase(msg);
       this.trackContext(msg);
       for (const block of msg.message.content) {
-        if (block.type !== "tool_use" || block.name !== "Bash") continue;
+        if (block.type !== "tool_use") continue;
+        const refusal = this.refusals.get(callKey(block.name, block.input));
+        if (refusal) this.retries.set(block.id, refusal);
+        if (block.name !== "Bash") continue;
         const cmd = String((block.input as { command?: unknown }).command ?? "");
         if (/\bgh\s+pr\s+create\b/.test(cmd)) this.prCreates.add(block.id);
       }
     }
-    if (msg.type === "user") this.pinCreatedPrs(msg);
+    if (msg.type === "user") {
+      this.pinCreatedPrs(msg);
+      this.settleRefusals(msg);
+    }
+  }
+
+  /** Another go at a refused step (its tool call → the refusal): once one works, there's nothing left to allow. */
+  private retries = new Map<string, string>();
+  private settleRefusals(msg: Extract<SDKMessage, { type: "user" }>) {
+    if (!this.retries.size || !Array.isArray(msg.message.content)) return;
+    for (const block of msg.message.content) {
+      if (block.type !== "tool_result") continue;
+      const refusal = this.retries.get(block.tool_use_id);
+      if (refusal && this.retries.delete(block.tool_use_id) && !block.is_error) this.dropRefusal(refusal);
+    }
   }
 
   /** When Claude opens a PR with `gh pr create`, pin it even if it forgets to call post_link. */

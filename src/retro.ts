@@ -6,7 +6,7 @@
 // What a retro produces for the app (notes, new preferences) waits in `paths.updates` until the app
 // confirms it has it: the app may be disconnected while a retro runs.
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
-import type { ClientUpdate, LoggedMessage, ProjectMemoryEntry, RemoteInfo, RetroNote, SessionSummary } from "@harness/protocol";
+import type { ClientUpdate, LoggedMessage, ProjectMemoryEntry, RemoteInfo, RetroNote, SessionSummary } from "./protocol";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";

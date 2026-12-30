@@ -2,7 +2,7 @@
 // The service runs `bun <this script> serve`, restarts on crash and starts at login/boot.
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { HOME, paths } from "./config";
 
@@ -13,9 +13,18 @@ export const PID_FILE = join(HOME, "worker.pid");
 /** Present when the worker runs detached instead of under systemd (Linux without lingering). */
 const DETACHED_MARKER = join(HOME, "detached");
 
+/** Who runs this: asked of the system, as `su`, cron and containers leave $USER unset or wrong (and Bun believes it). */
+export const user = () => sh(["id", "-un"]).out;
+
+/** systemd's per-user manager is found through this folder, which only a full login sets (not `su` or `sudo -i`). */
+function userBus(): Record<string, string> {
+  const dir = `/run/user/${userInfo().uid}`;
+  return process.platform === "linux" && !process.env.XDG_RUNTIME_DIR && existsSync(dir) ? { XDG_RUNTIME_DIR: dir } : {};
+}
+
 function sh(cmd: string[]): { ok: boolean; out: string } {
   try {
-    const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
+    const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe", env: { ...process.env, ...userBus() } });
     return { ok: r.exitCode === 0, out: `${r.stdout.toString()}${r.stderr.toString()}`.trim() };
   } catch (e) {
     return { ok: false, out: `${cmd[0]}: ${(e as Error).message}` }; // not installed (e.g. no loginctl)
@@ -77,10 +86,28 @@ function launchdDomain(): string {
   return sh(["launchctl", "print", gui]).ok ? gui : `user/${uid()}`;
 }
 
+const loaded = () => sh(["launchctl", "print", `${launchdDomain()}/${LABEL}`]).ok;
+
+/** Take the service out of launchd, and wait for that: until it has stopped, it can't be loaded again. */
+function unload() {
+  sh(["launchctl", "bootout", `${launchdDomain()}/${LABEL}`]);
+  for (let i = 0; i < 100 && loaded(); i++) Bun.sleepSync(100);
+}
+
+function load() {
+  let r = { ok: false, out: "" };
+  // launchd can still be busy with the one before for a moment after it's gone from its list.
+  for (let i = 0; i < 10 && !r.ok; i++) {
+    if (i) Bun.sleepSync(300);
+    r = sh(["launchctl", "bootstrap", launchdDomain(), plistPath()]);
+  }
+  if (!r.ok) throw new Error(`launchctl bootstrap failed: ${r.out}`);
+}
+
 // ---------------------------------------------------------------- Linux
 
 function lingering(): boolean {
-  return sh(["loginctl", "show-user", process.env.USER ?? "", "-p", "Linger", "--value"]).out === "yes";
+  return sh(["loginctl", "show-user", user(), "-p", "Linger", "--value"]).out === "yes";
 }
 
 function startDetached() {
@@ -94,6 +121,8 @@ function startDetached() {
     env: { ...process.env, PATH: servicePath(), HARNESS_HOME: HOME },
   });
   child.unref();
+  // It writes this itself once it's up; until then this is how `ensure` knows one is starting.
+  if (child.pid) writeFileSync(PID_FILE, String(child.pid));
 }
 
 function stopDetached() {
@@ -101,10 +130,28 @@ function stopDetached() {
   if (pid) {
     try {
       process.kill(pid, "SIGTERM");
+      // Until it has let go of the socket, another refuses to start.
+      for (let i = 0; i < 50 && pidAlive(); i++) Bun.sleepSync(100);
+      if (pidAlive()) process.kill(pid, "SIGKILL");
     } catch {
       // already gone
     }
   }
+}
+
+/**
+ * When Linux runs out of memory it ends one process, and systemd's default then stops the whole service: every chat
+ * and the worker, for one chat's greed. This leaves it at the one.
+ */
+const SURVIVE = "OOMPolicy=continue";
+
+/** A service installed before that was in there gets it with its next restart. */
+function mendUnit() {
+  if (!existsSync(unitPath())) return;
+  const now = readFileSync(unitPath(), "utf8");
+  if (now.includes("OOMPolicy=")) return;
+  writeFileSync(unitPath(), now.replace(/^RestartSec=.*$/m, (line) => `${line}\n${SURVIVE}`));
+  sh(["systemctl", "--user", "daemon-reload"]);
 }
 
 const unitPath = () => join(homedir(), ".config", "systemd", "user", UNIT);
@@ -112,7 +159,7 @@ const unitPath = () => join(homedir(), ".config", "systemd", "user", UNIT);
 function unit(): string {
   const quote = (a: string) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
   return `[Unit]
-Description=Vovka worker
+Description=Remote harness: Claude Code chats over MCP
 After=network-online.target
 
 [Service]
@@ -121,6 +168,7 @@ Environment=PATH=${servicePath()}
 Environment=HARNESS_HOME=${HOME}
 Restart=always
 RestartSec=5
+${SURVIVE}
 StandardOutput=append:${LOG_FILE}
 StandardError=append:${LOG_FILE}
 
@@ -142,10 +190,9 @@ export function install(): string[] {
   if (process.platform === "darwin") {
     mkdirSync(join(homedir(), "Library", "LaunchAgents"), { recursive: true });
     const domain = launchdDomain();
-    sh(["launchctl", "bootout", `${domain}/${LABEL}`]);
+    unload();
     writeFileSync(plistPath(), plist());
-    const r = sh(["launchctl", "bootstrap", domain, plistPath()]);
-    if (!r.ok) throw new Error(`launchctl bootstrap failed: ${r.out}`);
+    load();
     notes.push(`Installed launchd agent ${LABEL} in ${domain}`);
     if (domain.startsWith("user/")) {
       notes.push("Nobody is logged in at this Mac's screen, so the worker runs outside the login session. If Claude can't read its login from the keychain, log in at the screen once or run `claude setup-token`.");
@@ -153,8 +200,11 @@ export function install(): string[] {
   } else if (process.platform === "linux") {
     mkdirSync(join(homedir(), ".config", "systemd", "user"), { recursive: true });
     writeFileSync(unitPath(), unit());
-    sh(["loginctl", "enable-linger", process.env.USER ?? ""]);
+    const linger = sh(["loginctl", "enable-linger", user()]);
+    if (!linger.ok) sh(["sudo", "-n", "loginctl", "enable-linger", user()]);
     if (lingering()) {
+      // Allowing it starts the user's systemd, which takes a moment to answer.
+      for (let i = 0; i < 20 && !sh(["systemctl", "--user", "show-environment"]).ok; i++) Bun.sleepSync(250);
       rmSync(DETACHED_MARKER, { force: true });
       for (const cmd of [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", UNIT], ["systemctl", "--user", "restart", UNIT]]) {
         const r = sh(cmd);
@@ -163,15 +213,15 @@ export function install(): string[] {
       notes.push(`Installed systemd user service ${UNIT}; it keeps running after you disconnect and starts at boot.`);
     } else {
       // Without lingering systemd stops user services when the last login ends, i.e. when SSH disconnects.
-      // Run detached from any session instead; the app restarts it over SSH if it ever stops.
+      // Run detached from any session instead; an app restarts it over SSH if it ever stops.
       writeFileSync(DETACHED_MARKER, "");
       startDetached();
       notes.push(
-        `Lingering isn't allowed for ${process.env.USER}, so the worker runs detached instead of under systemd. It keeps running after you disconnect but won't start by itself after a reboot; Vovka restarts it when it connects. An admin can fix that with \`sudo loginctl enable-linger ${process.env.USER}\`.`,
+        `There's no systemd for ${user()} here (or lingering isn't allowed), so it runs on its own instead: it keeps running after you disconnect, but doesn't start by itself after a reboot (\`remote-harness service ensure\` starts it). Where there is systemd, an admin can fix that with \`sudo loginctl enable-linger ${user()}\`, then \`remote-harness service install\`.`,
       );
     }
   } else {
-    throw new Error(`Running as a service isn't supported on ${process.platform}; run \`harness-worker serve\` yourself.`);
+    throw new Error(`Running as a service isn't supported on ${process.platform}; run \`remote-harness serve\` yourself.`);
   }
   notes.push(`Logs: ${LOG_FILE}`);
   return notes;
@@ -179,7 +229,7 @@ export function install(): string[] {
 
 export function uninstall(): string[] {
   if (process.platform === "darwin") {
-    sh(["launchctl", "bootout", `${launchdDomain()}/${LABEL}`]);
+    unload();
     rmSync(plistPath(), { force: true });
     return [`Removed launchd agent ${LABEL}`];
   }
@@ -196,6 +246,10 @@ export function uninstall(): string[] {
 
 export function restart(): string[] {
   if (process.platform === "darwin") {
+    if (!loaded() && existsSync(plistPath())) {
+      load();
+      return ["Started"];
+    }
     const r = sh(["launchctl", "kickstart", "-k", `${launchdDomain()}/${LABEL}`]);
     if (!r.ok) throw new Error(`launchctl kickstart failed: ${r.out}`);
     return ["Restarted"];
@@ -205,6 +259,7 @@ export function restart(): string[] {
       startDetached();
       return ["Restarted (detached)"];
     }
+    mendUnit();
     const r = sh(["systemctl", "--user", "restart", UNIT]);
     if (!r.ok) throw new Error(`systemctl restart failed: ${r.out}`);
     return ["Restarted"];
@@ -284,7 +339,7 @@ export async function answering(timeoutMs = 2000): Promise<boolean> {
 }
 
 /**
- * The app's repair step: leave a healthy worker alone, restart an installed one that stopped,
+ * The repair step: leave a healthy worker alone, restart an installed one that stopped,
  * install one that's missing. Then wait for it to answer.
  */
 export async function ensure(): Promise<string[]> {

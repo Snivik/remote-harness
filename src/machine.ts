@@ -1,15 +1,16 @@
-// Machine-level chores the desktop app can ask for: Claude status and login.
-import type { ClaudeStatus } from "@harness/protocol";
-import { CLAUDE_PATH } from "./session";
+// Machine-level chores: Claude's status and login, asked for by setup or by an app.
+import type { ClaudeStatus } from "./protocol";
+import { claudePath } from "./session";
 
 export const WORKER_VERSION = process.env.HARNESS_WORKER_VERSION ?? "dev";
 
-const claudeBin = () => CLAUDE_PATH ?? "claude";
+const claudeBin = () => claudePath() ?? "claude";
 
 /** Run a command; a missing program counts as a failure instead of throwing. */
 function run(cmd: string[]): { exitCode: number; stdout: string } {
   try {
-    const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
+    // Said outright: Bun's default is the environment it started with, without what `serve` added since.
+    const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe", env: process.env });
     return { exitCode: r.exitCode, stdout: r.stdout.toString() };
   } catch {
     return { exitCode: 127, stdout: "" };
@@ -84,6 +85,10 @@ export async function loginFinish(code: string): Promise<ClaudeStatus> {
   const output = login.output;
   login = undefined;
   const status = claudeStatus();
-  if (!status.loggedIn) throw new Error(`Login didn't complete:\n${output.slice(-800).trim()}`);
+  if (!status.loggedIn) {
+    // After the link and the prompt for the code comes what went wrong.
+    const said = output.split(/Paste code here[^>]*>/).at(-1)!.trim();
+    throw new Error(done === "timeout" ? "Signing in took too long. Start it again." : said.slice(-800) || "Signing in didn't work. Start it again.");
+  }
   return status;
 }

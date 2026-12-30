@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
-import type { ProjectInfo } from "@harness/protocol";
+import type { ProjectInfo } from "./protocol";
 import { paths } from "./config";
 
 /** No prompts: nobody can answer them. Keys that need approval (e.g. 1Password's agent) fail or time out. */
@@ -33,7 +34,10 @@ async function gitWithin(timeoutMs: number, cwd: string, ...args: string[]): Pro
 export async function initRepo(path: string) {
   mkdirSync(path, { recursive: true });
   await git(path, "init", "-b", "main");
-  await git(path, "commit", "--allow-empty", "-m", "Start");
+  // A fresh machine has no name and email set, and git won't commit without them.
+  const known = await git(path, "config", "user.email").then(Boolean, () => false);
+  const identity = known ? [] : ["-c", "user.name=remote-harness", "-c", `user.email=remote-harness@${hostname()}`];
+  await git(path, ...identity, "commit", "--allow-empty", "-m", "Start");
 }
 
 export async function assertRepo(repoPath: string) {
@@ -51,19 +55,17 @@ export function slugify(text: string, max = 40): string {
 }
 
 /**
- * Create `branch` in a fresh worktree under ~/.agent-harness/worktrees/<project>/.
- * The base is fetched from origin first when the repo has one, so new work starts from the latest.
- */
-/**
  * A new worktree on a new branch from the freshest base we can get: origin's, fetched with a time limit (a
  * fetch can wait forever on a key that needs approval on the machine's screen), else the last fetched
- * origin/<base>, else the local branch. `note` says what happened when it isn't the fresh one.
+ * origin/<base>, else the local branch. `note` says what happened when it isn't the fresh one. A repository
+ * without an origin has only its local branch.
  */
 export async function createWorktree(project: ProjectInfo, branch: string, base?: string): Promise<{ dir: string; note?: string }> {
   const baseRef = base ?? project.base;
   let startPoint = baseRef;
   let note: string | undefined;
-  try {
+  const remote = await git(project.repoPath, "remote", "get-url", "origin").then(() => true, () => false);
+  if (remote) try {
     await gitWithin(20_000, project.repoPath, "fetch", "--quiet", "origin", baseRef);
     startPoint = `origin/${baseRef}`;
   } catch (e) {

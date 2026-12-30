@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { SessionSummary } from "@harness/protocol";
+import type { SessionSummary } from "./protocol";
 import { ago, chatCard, chatLine } from "./overview";
 
 const now = Date.parse("2026-12-11T12:00:00Z");

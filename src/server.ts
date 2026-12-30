@@ -2,7 +2,7 @@
 // detach at any time; sessions keep running either way. Remote clients come in through `attach` over SSH.
 import type { Socket } from "bun";
 import { existsSync, rmSync } from "node:fs";
-import { ClientFrame, parseJson, type WorkerFrame } from "@harness/protocol";
+import { ClientFrame, parseJson, type WorkerFrame } from "./protocol";
 import type { Manager } from "./manager";
 
 interface Conn {
@@ -121,12 +121,12 @@ export async function request(path: string, command: unknown): Promise<unknown> 
           reject(err);
         },
       },
-    }).catch(() => reject(new Error("The worker isn't running. Start it with `harness-worker service install` or `harness-worker serve`.")));
+    }).catch(() => reject(new Error("The worker isn't running. Start it with `remote-harness service ensure`.")));
   });
 }
 
 /**
- * Bridge the worker socket to stdin/stdout: `ssh host harness-worker attach` is how the app connects.
+ * Bridge the worker socket to stdin/stdout: `ssh host … attach` is how an app connects.
  * Exits when either side closes, so a dropped SSH connection ends it cleanly.
  */
 export async function attach(path: string): Promise<void> {

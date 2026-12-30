@@ -1,7 +1,8 @@
 // The in-process MCP server every session gets. Claude uses it to tell the sidebar what it's doing.
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
-import { LinkColour, LinkIcon, LinkKind, Phase, type Ticket } from "@harness/protocol";
+import { LinkColour, LinkIcon, LinkKind, Phase, type Ticket } from "./protocol";
+import { hasApp } from "./access";
 
 /** What Claude pins: see `post_link`. */
 export interface NewLink {
@@ -106,10 +107,10 @@ export function harnessServer(sink: ReportSink) {
       ),
       tool(
         "remember",
-        "Save one durable fact about this project for every future session, on every machine the developer works on this project from: tools and commands to use, how auth works, test/build commands, conventions, gotchas and their fixes. Not task progress. Set everywhere: false for a fact true only on this machine (a local path, what's installed or signed in here).",
+        "Save one durable fact about this project for every future session, on every machine it's worked on from: tools and commands to use, how auth works, test/build commands, conventions, gotchas and their fixes. Not task progress. Set everywhere: false for a fact true only on this machine (a local path, what's installed or signed in here).",
         {
           note: z.string().min(3).max(500).describe("One specific fact, e.g. 'Use gh for GitHub (PRs, checks); raw git push needs the SSH remote'"),
-          everywhere: z.boolean().optional().describe("Default true: the fact goes to this project's memory on the developer's other machines too. false: only this machine."),
+          everywhere: z.boolean().optional().describe("Default true: the fact goes to this project's memory on the owner's other machines too. false: only this machine."),
         },
         async ({ note, everywhere }) => {
           sink.remember(note, everywhere ?? true);
@@ -127,7 +128,7 @@ export function harnessServer(sink: ReportSink) {
       ),
       tool(
         "reply",
-        "Answer a message from someone the developer gave a key to (it arrived as <message from=… reply-id=…>). They see only this answer, nothing else of this chat, so make it complete; you may answer the same message more than once (say, once now and again when the work is done).",
+        "Answer a message from someone with a key to this machine (it arrived as <message from=… reply-id=…>). They see only this answer, nothing else of this chat, so make it complete; you may answer the same message more than once (say, once now and again when the work is done).",
         { id: z.string().describe("The message's reply-id"), message: z.string().min(1) },
         async ({ id, message }) => {
           const error = sink.reply(id, message);
@@ -138,17 +139,36 @@ export function harnessServer(sink: ReportSink) {
   });
 }
 
-/** Added for a chat that runs in the project's own folder rather than a worktree of its own. */
-export const PROJECT_FOLDER_INSTRUCTIONS = `
+/** Where this chat works, and what it shares with others there. */
+function place(inFolder: boolean, repo: boolean): string {
+  if (!repo) {
+    return `
+## Where this chat works
+In a plain folder, not a git repository: nothing here is versioned, so there's no undo. Other chats may be working in the same folder; leave files you didn't make alone unless they're part of what you were asked to do.`.trim();
+  }
+  if (!inFolder) return "You work in your own git worktree on your own branch.";
+  return `
 ## This chat runs in the project's own folder
-It isn't a worktree of its own: no branch was made for it, and closing the chat leaves the folder and its branches as they are. Other Vovka chats work in worktrees that share this repository's \`.git\`; \`~/.agent-harness/sessions.json\` lists them all (\`worktreePath\`, \`branch\`). Never remove, reset or prune those worktrees or delete their branches, and don't run \`git gc --prune=now\` while they're open. If you switch branches here, say so, and don't leave uncommitted changes behind.`.trim();
+It isn't a worktree of its own: no branch was made for it, and closing the chat leaves the folder and its branches as they are. Other chats work in worktrees that share this repository's \`.git\`; \`~/.agent-harness/sessions.json\` lists them all (\`worktreePath\`, \`branch\`). Never remove, reset or prune those worktrees or delete their branches, and don't run \`git gc --prune=now\` while they're open. If you switch branches here, say so, and don't leave uncommitted changes behind.`.trim();
+}
 
-export const HARNESS_INSTRUCTIONS = `
+/** With an app, someone watches a dashboard; without one, whoever wrote sees only what's sent back. */
+const WATCHED = `
 # Vovka
 This session runs inside Vovka, a harness for agentic development. The user watches a dashboard instead of reading every message, so keep it current with the \`harness\` MCP tools:
 - \`report_status\` on every phase change (planning, writing_code, waiting_ci, babysitting_review, blocked, idle, needs_cleanup, done) with a short present-tense status line. Use \`blocked\` whenever you need the user's input or a decision, and \`done\` once the work is finished (merged, cleaned up) and nothing is left to do.
 - \`report_ticket\` as soon as you know the issue-tracker ticket (e.g. Linear) you're working on, and again whenever you move it to another state.
 - \`post_link\` for anything the user may want to open: a PR you opened (stacked PRs as one \`stack\` pin), a running dashboard or preview URL, a plan or doc, a Slack thread, a claude.ai artifact.
 - \`unpin_link\` when a pinned link stops being useful (a PR closed or replaced by another, a stopped preview, a superseded doc), so the pins show only what's current.
-These calls are cheap; prefer reporting too often over too rarely. You work in your own git worktree on your own branch.
-`.trim();
+These calls are cheap; prefer reporting too often over too rarely.`.trim();
+
+const UNATTENDED = `
+# How this session is used
+It runs as a service on a remote machine, with nobody at the screen. Whoever works with it writes over MCP: their messages arrive as \`<message from=… reply-id=…>\`, and they see only what you send back with the \`harness\` MCP server's \`reply\` tool. So:
+- Answer every message with \`reply\`, complete in itself: results, where files are, what went wrong. For long work, answer once at the start with your plan and again when it's done.
+- When you need a decision or something only they have, ask with \`reply\` and end your turn; their answer is the next message.
+- \`report_status\` when what you're doing changes, in one short present-tense line: it's what they see when they list the chats. \`blocked\` when you're waiting on them, \`done\` when nothing is left to do.
+- \`post_link\` for pages worth opening (a pull request, a preview, a document), and \`report_ticket\` when the work belongs to one.`.trim();
+
+/** What a session is told about where it runs and how to report. */
+export const sessionInstructions = (inFolder: boolean, repo: boolean): string => `${hasApp() ? WATCHED : UNATTENDED}\n\n${place(inFolder, repo)}`;

@@ -1,6 +1,6 @@
 {
   "name": "remote-harness",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Runs Claude Code on a remote machine as a service, and lets your agents use it over MCP",
   "private": true,
   "type": "module",

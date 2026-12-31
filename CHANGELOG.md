@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- Install on another machine from your own computer: give the installer its SSH address. Everything is downloaded to
+  your computer and copied over, so the machine doesn't need access to GitHub.
+- Installing where it's installed already only updates it: no questions again, and nothing at all when it's the newest
+  version. It asks before stopping chats that are working.
+- The installer leaves a machine that Vovka looks after to Vovka, rather than replace the version it put there.
+
 ## 0.1.0
 
 The first version on its own. It was the part of Vovka, a desktop app for running Claude Code on many machines, that

@@ -3,8 +3,12 @@
 #
 #   curl -fsSL https://github.com/Snivik/remote-harness/releases/latest/download/install.sh | sh
 #
+# Or on another machine, from this one, given its SSH address:
+#
+#   curl -fsSL https://github.com/Snivik/remote-harness/releases/latest/download/install.sh | sh -s -- root@my-vps
+#
 # It puts everything in ~/.agent-harness, plus one command, `remote-harness`. With nobody at the terminal, or to skip
-# the questions, give the answers: … | sh -s -- --yes --public
+# the questions, give the answers: … | sh -s -- [root@my-vps] --yes --public
 # (scripts/build.sh fills in the version and checksum below for a release.)
 set -eu
 
@@ -40,6 +44,12 @@ sha256() {
   if have sha256sum; then sha256sum "$1"; elif have shasum; then shasum -a 256 "$1"; else openssl dgst -sha256 -r "$1"; fi | cut -d' ' -f1
 }
 
+# Runs a command that may ask things. This script may be coming through a pipe, so the command gets the terminal the
+# output goes to as its input: not /dev/tty, which on a Mac ssh hears nothing from over a shared connection.
+asking() {
+  if [ ! -t 1 ]; then "$@" </dev/null; elif [ -t 0 ]; then "$@"; else "$@" <&1; fi
+}
+
 platform() {
   os=$(uname -s); arch=$(uname -m); musl=""; base=""
   case "$arch" in
@@ -59,6 +69,95 @@ platform() {
       echo "darwin-$arch$base" ;;
     *) fail "It runs on Linux and macOS, not $os." ;;
   esac
+}
+
+# What an installer elsewhere has to bring: which Bun, and whether it's missing here.
+needs() {
+  echo "$(platform) $([ "$("$HOME/.agent-harness/bin/bun" --version 2>/dev/null || true)" = "$BUN_VERSION" ] || echo bun)"
+}
+
+bun_url() { echo "${REMOTE_HARNESS_NPM:-https://registry.npmjs.org}/@oven/bun-$1/-/bun-$1-$BUN_VERSION.tgz"; }
+
+check() { # check FILE SHA256 NAME
+  [ "$(sha256 "$1")" = "$2" ] || fail "$3 doesn't match its checksum; nothing was changed."
+}
+
+# ---- Installing on another machine: everything is downloaded here, copied there with scp, and run there with ssh.
+
+quote() { printf "'"; printf %s "$1" | sed "s/'/'\\\\''/g"; printf "'"; }
+
+remote() { ssh $connection -- "$address" "$@" </dev/null; }
+
+copy() { # copy FILE… (to the folder there)
+  case "$address" in
+    *@*:*) scp $connection -- "$@" "${address%%@*}@[${address#*@}]:$folder/" ;;
+    *:*) scp $connection -- "$@" "[$address]:$folder/" ;;
+    *) scp $connection -- "$@" "$address:$folder/" ;;
+  esac </dev/null || fail "Couldn't copy the files to $address."
+}
+
+leave() {
+  if [ -S "$here/ssh" ]; then
+    [ -z "$folder" ] || remote rm -rf "$folder" 2>/dev/null || true
+    ssh $connection -O exit -- "$address" 2>/dev/null || true
+  fi
+  rm -rf "$here"
+}
+
+there() { # there ADDRESS [OPTION…]
+  address=$1; shift
+  have ssh && have scp || fail "It needs ssh and scp to install on another machine."
+  have curl || have wget || fail "It needs curl or wget."
+  port=""
+  case "$address" in
+    *:*:*) ;; # an IPv6 address
+    *:*) port=${address##*:}; address=${address%:*} ;;
+  esac
+  # In /tmp, as the path of a connection's socket has to be short.
+  here=$(mktemp -d /tmp/remote-harness.XXXXXX); folder=""
+  # One connection for all of it, so a password is asked for once.
+  connection="-o ControlMaster=auto -o ControlPath=$here/ssh -o ControlPersist=60 -o ConnectTimeout=20 -o ServerAliveInterval=15${port:+ -o Port=$port}"
+  trap leave EXIT
+  trap 'exit 1' INT TERM HUP
+
+  say "Connecting to $address"
+  # The last line, in case the login there says hello first.
+  folder=$(remote mktemp -d /tmp/remote-harness.XXXXXX | tail -n 1)
+  case "$folder" in /tmp/remote-harness.*) ;; *) folder=""; fail "Couldn't get into $address with ssh." ;; esac
+
+  fetch "$URL/install.sh" "$here/install.sh"
+  copy "$here/install.sh" >/dev/null
+  what=$(remote sh "$folder/install.sh" --needs | tail -n 1)
+  target=${what%% *}
+  [ -n "$target" ] && [ -n "$(bun_sha256 "$target")" ] || fail "Nothing was installed on $address."
+  say "Downloading remote-harness $VERSION for $target"
+  fetch "$URL/remote-harness.js" "$here/remote-harness.js"
+  check "$here/remote-harness.js" "$PROGRAM_SHA256" "The download"
+  case "$what" in
+    *" bun")
+      fetch "$(bun_url "$target")" "$here/bun.tgz"
+      check "$here/bun.tgz" "$(bun_sha256 "$target")" "Bun's download"
+      copy "$here/bun.tgz" ;;
+  esac
+  copy "$here/remote-harness.js"
+
+  say "Installing on $address"
+  run="sh $folder/install.sh --from $folder"
+  for option; do run="$run $(quote "$option")"; done
+  status=0
+  # The questions need a terminal there too.
+  if [ -t 1 ]; then
+    asking ssh -t -o LogLevel=ERROR $connection -- "$address" "$run" || status=$?
+    say ""
+    say "That was on $address. Commands for it run there: ssh ${port:+-p $port }$address"
+  else remote "$run" || status=$?; fi
+  return "$status"
+}
+
+# ---- Installing on this machine.
+
+get() { # get NAME URL FILE: from what was brought along, or else from the internet
+  if [ -n "$brought" ]; then cp "$brought/$1" "$3"; else say "Downloading $4"; fetch "$2" "$3"; fi
 }
 
 # git (for projects) and what Claude Code's installer needs, from the system's packages, where they're missing.
@@ -95,9 +194,16 @@ packages() {
 
 main() {
   case "$VERSION" in @*) fail "This is the installer's source. Use the one from a release, or run scripts/build.sh." ;; esac
+  [ -n "${HOME:-}" ] || fail "HOME isn't set"
+  brought=""
+  case "${1:-}" in
+    --needs) needs; return ;;
+    --from) brought=$2; shift 2 ;;
+    "" | -*) ;;
+    *) there "$@"; return ;;
+  esac
   update=""
   if [ "${1:-}" = --update ]; then update=1; shift; fi
-  [ -n "${HOME:-}" ] || fail "HOME isn't set"
   have curl || have wget || have apt-get || have dnf || have apk || fail "It needs curl or wget."
 
   target=$(platform)
@@ -110,19 +216,30 @@ main() {
   trap 'rm -rf "$tmp"' EXIT
   trap 'exit 1' INT TERM HUP
 
-  if [ "$("$home/bin/bun" --version 2>/dev/null || true)" != "$BUN_VERSION" ]; then
-    say "Downloading Bun $BUN_VERSION, which it runs on"
-    fetch "${REMOTE_HARNESS_NPM:-https://registry.npmjs.org}/@oven/bun-$target/-/bun-$target-$BUN_VERSION.tgz" "$tmp/bun.tgz"
-    [ "$(sha256 "$tmp/bun.tgz")" = "$(bun_sha256 "$target")" ] || fail "Bun's download doesn't match its checksum; nothing was installed."
+  bun="$home/bin/bun"
+  if [ "$("$bun" --version 2>/dev/null || true)" != "$BUN_VERSION" ]; then
+    get bun.tgz "$(bun_url "$target")" "$tmp/bun.tgz" "Bun $BUN_VERSION, which it runs on"
+    check "$tmp/bun.tgz" "$(bun_sha256 "$target")" "Bun's download"
     tar -xzf "$tmp/bun.tgz" -C "$tmp" package/bin/bun
-    chmod 755 "$tmp/package/bin/bun"
-    "$tmp/package/bin/bun" --version >/dev/null 2>&1 || fail "Bun doesn't run here ($target)."
-    mv "$tmp/package/bin/bun" "$home/bin/bun"
+    bun="$tmp/package/bin/bun"
+    chmod 755 "$bun"
+    "$bun" --version >/dev/null 2>&1 || fail "Bun doesn't run here ($target)."
   fi
 
-  say "Downloading remote-harness $VERSION"
-  fetch "$URL/remote-harness.js" "$tmp/program.js"
-  [ "$(sha256 "$tmp/program.js")" = "$PROGRAM_SHA256" ] || fail "The download doesn't match its checksum; nothing was changed."
+  get remote-harness.js "$URL/remote-harness.js" "$tmp/program.js" "remote-harness $VERSION"
+  check "$tmp/program.js" "$PROGRAM_SHA256" "The download"
+
+  if [ -z "$update" ]; then
+    next=0
+    asking "$bun" "$tmp/program.js" arrive "$@" || next=$?
+    case "$next" in
+      0) ;;
+      10) update=1 ;;
+      11) return 0 ;;
+      *) return "$next" ;;
+    esac
+  fi
+  [ "$bun" = "$home/bin/bun" ] || mv "$bun" "$home/bin/bun"
   mv "$tmp/program.js" "$home/bin/harness-worker.js"
 
   if [ "$(id -u)" = 0 ] && [ -d /usr/local/bin ]; then dir=/usr/local/bin; else dir="$HOME/.local/bin"; fi
@@ -148,10 +265,9 @@ EOF
 
   say ""
   export REMOTE_HARNESS_INSTALLING=1
-  # This script may be coming through a pipe: the questions need the terminal itself.
+  [ -t 1 ] || set -- --yes "$@"
   status=0
-  if (: </dev/tty) 2>/dev/null && [ -t 1 ]; then "$command" setup "$@" </dev/tty || status=$?
-  else "$command" setup --yes "$@" </dev/null || status=$?; fi
+  asking "$command" setup "$@" || status=$?
 
   case ":$PATH:" in
     *":$dir:"*) ;;

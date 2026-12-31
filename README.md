@@ -13,13 +13,23 @@ carries on when your laptop is closed.
 
 ## Install
 
-On the machine, as the user the work should run as (root is fine on a VPS of its own):
+From your own computer (macOS or Linux), given the machine's SSH address:
+
+```sh
+curl -fsSL https://github.com/Snivik/remote-harness/releases/latest/download/install.sh | sh -s -- root@my-vps
+```
+
+That downloads everything to your computer, copies it over with `scp`, and installs it there with `ssh`, so the machine
+doesn't need access to GitHub. The address is what you'd give to `ssh`: `user@host`, `user@host:port` or a name from
+`~/.ssh/config`. The work runs as that user; root is fine on a VPS of its own.
+
+Or on the machine itself:
 
 ```sh
 curl -fsSL https://github.com/Snivik/remote-harness/releases/latest/download/install.sh | sh
 ```
 
-It asks four things and does the rest:
+Either way it asks four things and does the rest:
 
 1. **How much chats may do without asking.** Work on their own, or ask your agent first.
 2. **How to sign Claude in.** With a link you open on any device, or an API key.
@@ -39,20 +49,25 @@ Any other MCP client needs the same two things: the URL, and `Authorization: Bea
 { "mcpServers": { "my-vps": { "type": "http", "url": "https://…/mcp", "headers": { "Authorization": "Bearer rh_…" } } } }
 ```
 
-It needs Linux (x64 or arm64; Ubuntu, Debian, Fedora, Arch, Alpine…) or macOS, and about 1 GB of memory. If something
-goes wrong, `remote-harness setup` carries on from where it stopped.
+It needs Linux (x64 or arm64; Ubuntu, Debian, Fedora, Arch, Alpine…) or macOS, about 1 GB of memory, and the internet:
+Claude Code and Tailscale come from their own sites. If something goes wrong, `remote-harness setup` carries on from
+where it stopped.
+
+**On a machine that has it already**, the same command updates it, and keeps its chats, keys and settings. With the
+newest version there, it does nothing. If chats are working, it asks first: an update stops what they're doing, and each
+goes on where it was with its next message. A machine that an app such as Vovka looks after is left to that app.
 
 > **A key is as good as a login.** Whoever has it can have Claude run commands on the machine as the user it runs as.
 > Give each agent its own, use `--can` to limit what it may do, and `remote-harness key remove NAME` when it's done.
 
 ### Installing it without a terminal
 
-For an agent or a script doing it over SSH. With no terminal, setup asks nothing, does what it can, and ends with a
+For an agent or a script. With no terminal, setup asks nothing, does what it can, and ends with a
 list of what a person has to do, usually opening two links. Every step can be repeated.
 
 ```sh
 # 1. Install. It prints a Tailscale link for a person to open, unless the machine is on Tailscale already.
-ssh root@HOST 'curl -fsSL https://github.com/Snivik/remote-harness/releases/latest/download/install.sh | sh -s -- --yes --public'
+curl -fsSL https://github.com/Snivik/remote-harness/releases/latest/download/install.sh | sh -s -- root@HOST --yes --public
 
 # 2. Sign Claude in: this prints a link; the page behind it gives a code.
 ssh root@HOST remote-harness login
@@ -174,6 +189,6 @@ bun run typecheck && bun run test
 scripts/build.sh                  # dist/: the program and its installer
 ```
 
-To try the installer from a build, serve `dist/` and point `REMOTE_HARNESS_URL` at it. [docs/SPEC.md](docs/SPEC.md)
+To try the installer from a build: `REMOTE_HARNESS_URL=file://$PWD/dist sh dist/install.sh root@HOST`. [docs/SPEC.md](docs/SPEC.md)
 describes the inside: chats, the MCP, and the socket protocol apps use. A release is a tag: set the version in
-`package.json`, add its section to `CHANGELOG.md`, commit, then `git tag v0.1.1 && git push origin main v0.1.1`.
+`package.json`, add its section to `CHANGELOG.md`, commit, then `git tag v0.1.2 && git push origin main v0.1.2`.

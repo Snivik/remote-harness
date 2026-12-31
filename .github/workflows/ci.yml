@@ -68,6 +68,21 @@ jobs:
           ask "$token" | grep -q "not allowed"
           remote-harness uninstall
           ! curl -sS -m 5 "$url"
+      - name: Install on another machine over SSH, then again
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y -qq openssh-server >/dev/null
+          sudo useradd -m -s /bin/bash there
+          mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
+          sudo install -d -m 700 -o there /home/there/.ssh
+          sudo install -m 600 -o there ~/.ssh/id_ed25519.pub /home/there/.ssh/authorized_keys
+          sudo systemctl start ssh
+          ssh-keyscan localhost >> ~/.ssh/known_hosts
+          export REMOTE_HARNESS_URL="file://$PWD/dist"
+          sh dist/install.sh there@localhost:22 --yes --local --name there
+          ssh there@localhost .local/bin/remote-harness | tee /dev/stderr | grep -q running
+          sh dist/install.sh there@localhost | tee /dev/stderr | grep -q "is here already, and running"
+          ! ls -d /tmp/remote-harness.*
 
   release:
     name: Release

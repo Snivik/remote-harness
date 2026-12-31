@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { Capability, EffortLevel, PermissionMode, type Command, type ManagerSettings, type ManagerStatus, type PermissionRequest, type PhoneStatus, type ProjectInfo, type SessionSummary, type WorkerInfo } from "./protocol";
 import { addProject, HOME, loadConfig, MANAGER_DEFAULTS, paths, readEnv, saveConfig } from "./config";
 import { ALL_CAPS, changeLocal, hasApp, localAccess } from "./access";
+import { arrive } from "./arrival";
 import { assertRepo } from "./git";
 import { findReposNow, isRepo, listFolderNow } from "./scan";
 import { Manager } from "./manager";
@@ -392,6 +393,12 @@ async function command(cmd: string | undefined, sub: string | undefined, rest: s
     case "setup": {
       const reach: Reach | undefined = values.public ? "public" : values.tailnet ? "tailnet" : values.local ? "local" : undefined;
       return setup({ name: values.name, reach, mode: permissionMode(values.mode), key: values.key, manager: managerFlags() });
+    }
+    // Internal: what the installer should do on this machine, as its exit code.
+    case "arrive": {
+      const { yes: sayYes, ...asked } = values;
+      process.exitCode = await arrive(Object.keys(asked).length > 0, Boolean(sayYes));
+      return;
     }
     case "login":
       return login();

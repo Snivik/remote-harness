@@ -13,23 +13,36 @@ carries on when your laptop is closed.
 
 ## Install
 
-From your own computer (macOS or Linux), given the machine's SSH address:
+There are two ways. Both end with the same thing, and both can be run again later to update it.
 
-```sh
-curl -fsSL https://github.com/Snivik/remote-harness/releases/latest/download/install.sh | sh -s -- root@my-vps
-```
+| | Run it on | The remote machine needs |
+| --- | --- | --- |
+| [1. On the remote machine](#1-on-the-remote-machine) | the remote machine | to reach github.com (no account: this repository is public) |
+| [2. From your own computer](#2-from-your-own-computer) | your Mac or Linux computer | to accept SSH logins; it needs no access to github.com |
 
-That downloads everything to your computer, copies it over with `scp`, and installs it there with `ssh`, so the machine
-doesn't need access to GitHub. The address is what you'd give to `ssh`: `user@host`, `user@host:port` or a name from
-`~/.ssh/config`. The work runs as that user; root is fine on a VPS of its own.
+### 1. On the remote machine
 
-Or on the machine itself:
+Log in as the user the work should run as (root is fine on a VPS of its own), then:
 
 ```sh
 curl -fsSL https://github.com/Snivik/remote-harness/releases/latest/download/install.sh | sh
 ```
 
-Either way it asks four things and does the rest:
+### 2. From your own computer
+
+For a machine you can `ssh` into. Put its address at the end:
+
+```sh
+curl -fsSL https://github.com/Snivik/remote-harness/releases/latest/download/install.sh | sh -s -- root@my-vps
+```
+
+This downloads everything to your computer, copies it over with `scp`, and installs it there with `ssh`. The address is
+what you'd give to `ssh`: `user@host`, `user@host:port`, or a name from `~/.ssh/config`. The work runs as that user.
+`ssh` asks for a password at most once. To update a machine without access to GitHub, run the same command again.
+
+### What happens next
+
+It asks four things, in your terminal, and does the rest:
 
 1. **How much chats may do without asking.** Work on their own, or ask your agent first.
 2. **How to sign Claude in.** With a link you open on any device, or an API key.
@@ -49,11 +62,11 @@ Any other MCP client needs the same two things: the URL, and `Authorization: Bea
 { "mcpServers": { "my-vps": { "type": "http", "url": "https://…/mcp", "headers": { "Authorization": "Bearer rh_…" } } } }
 ```
 
-It needs Linux (x64 or arm64; Ubuntu, Debian, Fedora, Arch, Alpine…) or macOS, about 1 GB of memory, and the internet:
-Claude Code and Tailscale come from their own sites. If something goes wrong, `remote-harness setup` carries on from
+The remote machine needs Linux (x64 or arm64; Ubuntu, Debian, Fedora, Arch, Alpine…) or macOS, about 1 GB of memory, and
+the internet: Claude Code and Tailscale come from their own sites. If something goes wrong, `remote-harness setup` carries on from
 where it stopped.
 
-**On a machine that has it already**, the same command updates it, and keeps its chats, keys and settings. With the
+**On a machine that has it already**, either command updates it, and keeps its chats, keys and settings. With the
 newest version there, it does nothing. If chats are working, it asks first: an update stops what they're doing, and each
 goes on where it was with its next message. A machine that an app such as Vovka looks after is left to that app.
 
@@ -62,8 +75,8 @@ goes on where it was with its next message. A machine that an app such as Vovka 
 
 ### Installing it without a terminal
 
-For an agent or a script. With no terminal, setup asks nothing, does what it can, and ends with a
-list of what a person has to do, usually opening two links. Every step can be repeated.
+For an agent or a script. With no terminal, setup asks nothing, does what it can, and ends with a list of what a person has
+to do, usually opening two links. Every step can be repeated.
 
 ```sh
 # 1. Install. It prints a Tailscale link for a person to open, unless the machine is on Tailscale already.
